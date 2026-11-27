@@ -20,8 +20,79 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 
 namespace {
+
+// Float as a C++ literal: "40" -> "40.0f", "0.008" -> "0.008f".
+std::string cppFloat(float v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    std::string s = buf;
+    if (s.find_first_of(".e") == std::string::npos) s += ".0";
+    return s + "f";
+}
+
+// All current settings as default-member lines matching the header structs.
+std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
+                         float fog, float clarity, float sunAz, float sunEl,
+                         float tide, float waves) {
+    std::string out;
+    char line[160];
+    auto f = [&](const char* name, float val) {
+        std::snprintf(line, sizeof(line), "    float %-15s = %s;\n", name, cppFloat(val).c_str());
+        out += line;
+    };
+    auto i = [&](const char* type, const char* name, long long val) {
+        std::snprintf(line, sizeof(line), "    %-5s %-15s = %lld;\n", type, name, val);
+        out += line;
+    };
+
+    out += "// ---- TerrainParams (src/Terrain.h) ----\n";
+    std::snprintf(line, sizeof(line), "    uint32_t seed        = %uu;\n", t.seed);
+    out += line;
+    i("int", "resolution", t.resolution);
+    f("size", t.size);
+    f("heightScale", t.heightScale);
+    f("noiseScale", t.noiseScale);
+    i("int", "octaves", t.octaves);
+    f("persistence", t.persistence);
+    f("lacunarity", t.lacunarity);
+    f("redistribution", t.redistribution);
+    f("waterLevel", t.waterLevel);
+    std::snprintf(line, sizeof(line), "    glm::vec2 offset     {%s, %s};\n",
+                  cppFloat(t.offset.x).c_str(), cppFloat(t.offset.y).c_str());
+    out += line;
+
+    f("islandMaxArea", t.islandMaxArea);
+
+    out += "\n// ---- VegetationParams (src/Vegetation.h) ----\n";
+    out += std::string("    bool  enabled         = ") + (v.enabled ? "true" : "false") + ";\n";
+    f("forestCoverage", v.forestCoverage);
+    f("forestScale", v.forestScale);
+    f("forestEdge", v.forestEdge);
+    f("clearings", v.clearings);
+    f("forestDensity", v.forestDensity);
+    f("openTreeDensity", v.openTreeDensity);
+    f("coniferShare", v.coniferShare);
+    f("bushDensity", v.bushDensity);
+    f("flowerDensity", v.flowerDensity);
+    f("grassDensity", v.grassDensity);
+    f("rockDensity", v.rockDensity);
+    f("sway", v.sway);
+    f("palmDensity", v.palmDensity);
+    f("shellDensity", v.shellDensity);
+    f("crabDensity", v.crabDensity);
+
+    out += "\n// ---- View (src/main.cpp) ----\n";
+    f("fogDensity", fog);
+    f("waterClarity", clarity);
+    f("sunAzimuth", sunAz);
+    f("sunElevation", sunEl);
+    f("tideAmount", tide);
+    f("waveAmount", waves);
+    return out;
+}
 
 // Temporary orbit camera until the first-person controller exists.
 struct OrbitCamera {
@@ -96,7 +167,10 @@ int main() {
         bool  wireframe = false;
         float fogDensity = 0.0025f;
         float waterClarity = 0.25f; // 0 = opaque, 1 = fully see-through (straight down)
+        float tideAmount = 0.6f;    // meters the water rises/falls over a slow tide cycle
+        float waveAmount = 0.15f;   // meters of rolling wave height
         float sunAzimuth = 0.8f, sunElevation = 0.7f;
+        double copiedUntil = 0.0;   // show "Copied!" until this time
         const glm::vec3 sky(0.55f, 0.72f, 0.90f);
         std::mt19937 seedRng(std::random_device{}());
 
@@ -162,6 +236,31 @@ int main() {
                 cam.distance *= std::pow(0.9f, io.MouseWheel);
                 cam.distance = std::clamp(cam.distance, 10.0f, 2000.0f);
             }
+            if (!walking) {
+                // WASD pans the orbit target across the ground, relative to the view.
+                if (!io.WantCaptureKeyboard) {
+                    glm::vec3 fwd(-std::cos(cam.yaw), 0.0f, -std::sin(cam.yaw)); // toward target
+                    glm::vec3 right(-fwd.z, 0.0f, fwd.x);
+                    glm::vec3 move(0.0f);
+                    if (ImGui::IsKeyDown(ImGuiKey_W)) move += fwd;
+                    if (ImGui::IsKeyDown(ImGuiKey_S)) move -= fwd;
+                    if (ImGui::IsKeyDown(ImGuiKey_D)) move += right;
+                    if (ImGui::IsKeyDown(ImGuiKey_A)) move -= right;
+                    if (glm::dot(move, move) > 0.0f) {
+                        float speed = cam.distance * (io.KeyShift ? 1.5f : 0.6f); // units/s
+                        cam.target += glm::normalize(move) * speed * dt;
+                        float lim = terrain.params().size * 0.5f;
+                        cam.target.x = std::clamp(cam.target.x, -lim, lim);
+                        cam.target.z = std::clamp(cam.target.z, -lim, lim);
+                    }
+                }
+                // Ease the target's height onto the terrain so it never sinks into hills.
+                float groundY = terrain.heightAt(cam.target.x, cam.target.z);
+                cam.target.y += (groundY - cam.target.y) * std::min(1.0f, dt * 5.0f);
+            }
+
+            // Crabs flee from the walking player; in orbit mode nobody is nearby.
+            vegetation.update(dt, terrain, walking ? player.eyePosition() : glm::vec3(1e6f));
 
             // --- Terrain panel ---
             bool terrainChanged = false, vegChanged = false;
@@ -200,12 +299,20 @@ int main() {
                 vegChanged |= ui::SliderFloat("Clearings", &vparams.clearings, 0.0f, 0.8f);
                 vegChanged |= ui::SliderFloat("Forest density", &vparams.forestDensity, 0.0f, 2.0f);
                 vegChanged |= ui::SliderFloat("Open-land trees", &vparams.openTreeDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Conifer share", &vparams.coniferShare, 0.0f, 1.0f);
                 ImGui::SeparatorText("Ground cover");
                 vegChanged |= ui::SliderFloat("Bushes", &vparams.bushDensity, 0.0f, 3.0f);
                 vegChanged |= ui::SliderFloat("Flowers", &vparams.flowerDensity, 0.0f, 3.0f);
                 vegChanged |= ui::SliderFloat("Grass", &vparams.grassDensity, 0.0f, 3.0f);
                 vegChanged |= ui::SliderFloat("Rocks", &vparams.rockDensity, 0.0f, 3.0f);
                 ui::SliderFloat("Wind", &vparams.sway, 0.0f, 3.0f);
+            }
+            if (ImGui::CollapsingHeader("Islands", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Text("Islands detected: %d", terrain.islandCount());
+                terrainChanged |= ui::SliderFloat("Max island area", &params.islandMaxArea, 200.0f, 50000.0f, "%.0f m2", ImGuiSliderFlags_Logarithmic);
+                vegChanged |= ui::SliderFloat("Palms", &vparams.palmDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Shells", &vparams.shellDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Crabs", &vparams.crabDensity, 0.0f, 3.0f);
             }
             if (ImGui::CollapsingHeader("Mesh")) {
                 terrainChanged |= ui::SliderInt("Resolution", &params.resolution, 16, 1024);
@@ -215,6 +322,8 @@ int main() {
                 ImGui::Checkbox("Wireframe", &wireframe);
                 ui::SliderFloat("Fog density", &fogDensity, 0.0f, 0.01f, "%.4f");
                 ui::SliderFloat("Water clarity", &waterClarity, 0.0f, 1.0f);
+                ui::SliderFloat("Tide", &tideAmount, 0.0f, 3.0f, "%.2f m");
+                ui::SliderFloat("Waves", &waveAmount, 0.0f, 1.0f, "%.2f m");
                 ui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 6.283f);
                 ui::SliderFloat("Sun elevation", &sunElevation, 0.05f, 1.57f);
             }
@@ -228,6 +337,17 @@ int main() {
                 vparams = VegetationParams{};
                 terrainChanged = true;
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Copy params")) {
+                ImGui::SetClipboardText(paramsAsCode(params, vparams, fogDensity, waterClarity,
+                                                     sunAzimuth, sunElevation, tideAmount,
+                                                     waveAmount).c_str());
+                copiedUntil = glfwGetTime() + 2.0;
+            }
+            if (glfwGetTime() < copiedUntil) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Copied!");
+            }
 
             ImGui::Text("%zu terrain triangles | %.0f FPS", terrain.triangleCount(), io.Framerate);
             for (int k = 0; k < Vegetation::KindCount; ++k) {
@@ -235,7 +355,7 @@ int main() {
                 ImGui::Text("%s: %zu", Vegetation::kindName(kind), vegetation.instanceCount(kind));
                 if (k % 3 != 2) ImGui::SameLine();
             }
-            if (!walking) ImGui::TextDisabled("Drag: orbit   Scroll: zoom   F: walk   Esc: quit");
+            if (!walking) ImGui::TextDisabled("Drag: orbit  WASD: pan  Scroll: zoom  F: walk  Esc: quit");
             ImGui::End();
 
             if (regenClicked || (autoRegen && terrainChanged)) terrain.generate(params);
@@ -266,6 +386,9 @@ int main() {
                 setSceneUniforms(terrainShader, viewProj, lightDir, eye, sky, fogDensity);
                 terrainShader.set("uHeightScale", tp.heightScale);
                 terrainShader.set("uWaterLevel", terrain.waterHeight());
+                terrainShader.set("uTime", static_cast<float>(glfwGetTime()));
+                terrainShader.set("uTide", tideAmount);
+                terrainShader.set("uWave", waveAmount);
                 terrain.draw();
 
                 setSceneUniforms(vegShader, viewProj, lightDir, eye, sky, fogDensity);
@@ -276,6 +399,9 @@ int main() {
                 setSceneUniforms(waterShader, viewProj, lightDir, eye, sky, fogDensity);
                 waterShader.set("uWaterColor", glm::vec3(0.10f, 0.30f, 0.52f));
                 waterShader.set("uWaterAlpha", 1.0f - waterClarity);
+                waterShader.set("uTime", static_cast<float>(glfwGetTime()));
+                waterShader.set("uTide", tideAmount);
+                waterShader.set("uWave", waveAmount);
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 glDepthMask(GL_FALSE);

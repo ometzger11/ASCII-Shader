@@ -6,6 +6,7 @@
 #include <cstddef>
 
 Terrain::~Terrain() {
+    if (waterEbo_) glDeleteBuffers(1, &waterEbo_);
     if (waterVbo_) glDeleteBuffers(1, &waterVbo_);
     if (waterVao_) glDeleteVertexArrays(1, &waterVao_);
     if (ebo_) glDeleteBuffers(1, &ebo_);
@@ -43,8 +44,29 @@ void Terrain::generate(const TerrainParams& p) {
         return raw[static_cast<size_t>(z) * n + x];
     };
 
-    // 2. Vertices keep the real seabed shape; the water is a separate flat plane, so
-    //    the shoreline is the smooth intersection of the mesh with that plane.
+    // 2. Islands, plus a soft per-vertex island weight for the shader: the mask is
+    //    grown a few cells into the surrounding water so the shoreline has no seam.
+    detectIslands(raw, n, step, waterH);
+    std::vector<float> islandW(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) islandW[i] = islandMask_[i] ? 1.0f : 0.0f;
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<float> grown = islandW;
+        for (int z = 0; z < n; ++z)
+            for (int x = 0; x < n; ++x) {
+                size_t i = static_cast<size_t>(z) * n + x;
+                if (raw[i] > waterH) continue;              // only grow over water
+                float m = islandW[i];
+                if (x > 0)     m = std::max(m, islandW[i - 1]);
+                if (x < n - 1) m = std::max(m, islandW[i + 1]);
+                if (z > 0)     m = std::max(m, islandW[i - n]);
+                if (z < n - 1) m = std::max(m, islandW[i + n]);
+                grown[i] = m;
+            }
+        islandW.swap(grown);
+    }
+
+    // 3. Vertices keep the real seabed shape; the water is a separate surface, so
+    //    the shoreline is the smooth intersection of the mesh with it.
     //    heights_ (used for walking/placement) treats water as a flat surface.
     heights_.assign(raw.size(), 0.0f);
     std::vector<Vertex> verts(raw.size());
@@ -57,25 +79,11 @@ void Terrain::generate(const TerrainParams& p) {
             float hl = rawAt(x - 1, z), hr = rawAt(x + 1, z);
             float hd = rawAt(x, z - 1), hu = rawAt(x, z + 1);
             glm::vec3 normal = glm::normalize(glm::vec3(hl - hr, 2.0f * step, hd - hu));
-            verts[i] = { {-half + x * step, h, -half + z * step}, normal };
+            verts[i] = { {-half + x * step, h, -half + z * step}, normal, islandW[i] };
         }
     }
 
-    // Water plane covering the whole patch.
-    const float wv[] = {-half, waterH, -half,   half, waterH, -half,   half, waterH,  half,
-                        -half, waterH, -half,   half, waterH,  half,  -half, waterH,  half};
-    if (!waterVao_) {
-        glGenVertexArrays(1, &waterVao_);
-        glGenBuffers(1, &waterVbo_);
-    }
-    glBindVertexArray(waterVao_);
-    glBindBuffer(GL_ARRAY_BUFFER, waterVbo_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(wv), wv, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
-    glBindVertexArray(0);
-
-    // 3. Indices: two triangles per grid quad (CCW seen from above).
+    // 4. Indices: two triangles per grid quad (CCW seen from above).
     std::vector<uint32_t> idx;
     idx.reserve(static_cast<size_t>(n - 1) * (n - 1) * 6);
     for (int z = 0; z < n - 1; ++z) {
@@ -86,6 +94,89 @@ void Terrain::generate(const TerrainParams& p) {
     }
 
     upload(verts, idx);
+    buildWater(half, waterH);
+}
+
+// Label connected land regions (4-neighbour flood fill). A region is an island if
+// it's between 25 m² and islandMaxArea and doesn't touch the map edge (edge land
+// may continue off-map, so its size is unknown).
+void Terrain::detectIslands(const std::vector<float>& raw, int n, float step, float waterH) {
+    const size_t total = static_cast<size_t>(n) * n;
+    islandMask_.assign(total, 0);
+    islandCount_ = 0;
+
+    const float landH = waterH + 0.01f;
+    std::vector<uint8_t> seen(total, 0);
+    std::vector<int> stack, region;
+    const float cellArea = step * step;
+    for (size_t start = 0; start < total; ++start) {
+        if (raw[start] <= landH || seen[start]) continue;
+        region.clear();
+        stack.assign(1, static_cast<int>(start));
+        seen[start] = 1;
+        bool touchesEdge = false;
+        while (!stack.empty()) {
+            int i = stack.back();
+            stack.pop_back();
+            region.push_back(i);
+            int x = i % n, z = i / n;
+            if (x == 0 || z == 0 || x == n - 1 || z == n - 1) touchesEdge = true;
+            const int nb[4][2] = {{x - 1, z}, {x + 1, z}, {x, z - 1}, {x, z + 1}};
+            for (const auto& q : nb) {
+                if (q[0] < 0 || q[1] < 0 || q[0] >= n || q[1] >= n) continue;
+                size_t j = static_cast<size_t>(q[1]) * n + q[0];
+                if (raw[j] > landH && !seen[j]) { seen[j] = 1; stack.push_back(static_cast<int>(j)); }
+            }
+        }
+        float area = region.size() * cellArea;
+        if (!touchesEdge && area <= params_.islandMaxArea && area >= 25.0f) {  // ignore sandbars
+            for (int i : region) islandMask_[i] = 1;
+            ++islandCount_;
+        }
+    }
+}
+
+bool Terrain::isIsland(float x, float z) const {
+    const int n = std::max(2, params_.resolution);
+    if (islandCount_ == 0 || islandMask_.size() != static_cast<size_t>(n) * n) return false;
+    const float half = params_.size * 0.5f;
+    const float step = params_.size / static_cast<float>(n - 1);
+    int ix = std::clamp(static_cast<int>(std::lround((x + half) / step)), 0, n - 1);
+    int iz = std::clamp(static_cast<int>(std::lround((z + half) / step)), 0, n - 1);
+    return islandMask_[static_cast<size_t>(iz) * n + ix] != 0;
+}
+
+// Water surface: a grid (not one quad) so the vertex shader can move it in waves.
+void Terrain::buildWater(float half, float waterH) {
+    const int g = 160;                                  // quads per side
+    const float s = 2.0f * half / g;
+    std::vector<float> wv;
+    wv.reserve(static_cast<size_t>(g + 1) * (g + 1) * 3);
+    for (int z = 0; z <= g; ++z)
+        for (int x = 0; x <= g; ++x)
+            wv.insert(wv.end(), {-half + x * s, waterH, -half + z * s});
+    std::vector<uint32_t> wi;
+    wi.reserve(static_cast<size_t>(g) * g * 6);
+    for (int z = 0; z < g; ++z)
+        for (int x = 0; x < g; ++x) {
+            uint32_t a = z * (g + 1) + x, b = a + 1, c = a + g + 1, d = c + 1;
+            wi.insert(wi.end(), {a, c, b, b, c, d});
+        }
+
+    if (!waterVao_) {
+        glGenVertexArrays(1, &waterVao_);
+        glGenBuffers(1, &waterVbo_);
+        glGenBuffers(1, &waterEbo_);
+    }
+    glBindVertexArray(waterVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, waterVbo_);
+    glBufferData(GL_ARRAY_BUFFER, wv.size() * sizeof(float), wv.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, waterEbo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, wi.size() * sizeof(uint32_t), wi.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    glBindVertexArray(0);
+    waterIndexCount_ = static_cast<GLsizei>(wi.size());
 }
 
 void Terrain::upload(const std::vector<Vertex>& verts, const std::vector<uint32_t>& idx) {
@@ -104,6 +195,8 @@ void Terrain::upload(const std::vector<Vertex>& verts, const std::vector<uint32_
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, normal));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, island));
     glBindVertexArray(0);
 
     indexCount_ = static_cast<GLsizei>(idx.size());
@@ -119,7 +212,7 @@ void Terrain::draw() const {
 void Terrain::drawWater() const {
     if (!waterVao_) return;
     glBindVertexArray(waterVao_);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawElements(GL_TRIANGLES, waterIndexCount_, GL_UNSIGNED_INT, nullptr);
     glBindVertexArray(0);
 }
 
