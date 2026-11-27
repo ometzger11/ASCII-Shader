@@ -1,0 +1,301 @@
+#include <glad/gl.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+#include "Player.h"
+#include "Shader.h"
+#include "Shaders.h"
+#include "Terrain.h"
+#include "UiWidgets.h"
+#include "Vegetation.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <random>
+
+namespace {
+
+// Temporary orbit camera until the first-person controller exists.
+struct OrbitCamera {
+    glm::vec3 target{0.0f};
+    float yaw = 0.8f, pitch = 0.6f, distance = 220.0f;
+
+    glm::vec3 position() const {
+        return target + distance * glm::vec3(std::cos(pitch) * std::cos(yaw),
+                                             std::sin(pitch),
+                                             std::cos(pitch) * std::sin(yaw));
+    }
+    glm::mat4 view() const { return glm::lookAt(position(), target, glm::vec3(0, 1, 0)); }
+};
+
+void glfwErrorCallback(int code, const char* desc) {
+    std::fprintf(stderr, "GLFW error %d: %s\n", code, desc);
+}
+
+// Uniforms shared by every lit shader.
+void setSceneUniforms(const Shader& s, const glm::mat4& viewProj, const glm::vec3& lightDir,
+                      const glm::vec3& camPos, const glm::vec3& sky, float fog) {
+    s.use();
+    s.set("uViewProj", viewProj);
+    s.set("uLightDir", lightDir);
+    s.set("uCameraPos", camPos);
+    s.set("uSkyColor", sky);
+    s.set("uFogDensity", fog);
+}
+
+} // namespace
+
+int main() {
+    glfwSetErrorCallback(glfwErrorCallback);
+    if (!glfwInit()) return 1;
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE); // required on macOS
+
+    GLFWwindow* window = glfwCreateWindow(1280, 800, "ASCII Shader", nullptr, nullptr);
+    if (!window) { glfwTerminate(); return 1; }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+
+    if (!gladLoadGL(glfwGetProcAddress)) {
+        std::fprintf(stderr, "Failed to load OpenGL\n");
+        return 1;
+    }
+    std::printf("OpenGL %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 330 core");
+
+    {
+        Shader terrainShader(shaders::kTerrainVS, shaders::kTerrainFS);
+        Shader vegShader(shaders::kVegetationVS, shaders::kVegetationFS);
+        Shader waterShader(shaders::kWaterVS, shaders::kWaterFS);
+
+        TerrainParams params;
+        VegetationParams vparams;
+        Terrain terrain;
+        Vegetation vegetation;
+        terrain.generate(params);
+        vegetation.generate(terrain, vparams);
+
+        OrbitCamera cam;
+        bool  autoRegen = true;
+        bool  wireframe = false;
+        float fogDensity = 0.0025f;
+        float waterClarity = 0.25f; // 0 = opaque, 1 = fully see-through (straight down)
+        float sunAzimuth = 0.8f, sunElevation = 0.7f;
+        const glm::vec3 sky(0.55f, 0.72f, 0.90f);
+        std::mt19937 seedRng(std::random_device{}());
+
+        // --- Walk mode ---
+        Player player;
+        bool walking = false;
+        auto enterWalk = [&]() {
+            const auto& trees = vegetation.treePositions();
+            float x = 0.0f, z = 0.0f;
+            float yaw = std::uniform_real_distribution<float>(0.0f, 6.283f)(seedRng);
+            if (!trees.empty()) {
+                // Stand a few units from a random tree, facing it.
+                glm::vec3 t = trees[seedRng() % trees.size()];
+                x = t.x - std::cos(yaw) * 4.0f;
+                z = t.z - std::sin(yaw) * 4.0f;
+            }
+            player.spawn(terrain, x, z, yaw);
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+            if (glfwRawMouseMotionSupported())
+                glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+            player.resetMouse(window);
+            ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+            walking = true;
+        };
+        auto exitWalk = [&]() {
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            walking = false;
+        };
+
+        glEnable(GL_DEPTH_TEST);
+        double lastTime = glfwGetTime();
+
+        while (!glfwWindowShouldClose(window)) {
+            glfwPollEvents();
+            double now = glfwGetTime();
+            float dt = std::min(static_cast<float>(now - lastTime), 0.05f);
+            lastTime = now;
+
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+            ImGuiIO& io = ImGui::GetIO();
+
+            // --- Mode keys: F toggles walk mode; Esc leaves walk mode, else quits ---
+            if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+                if (walking) exitWalk(); else enterWalk();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                if (walking) exitWalk();
+                else glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+
+            // --- Camera input ---
+            if (walking) {
+                player.update(window, terrain, vegetation.colliders(), dt, !io.WantTextInput);
+            } else if (!io.WantCaptureMouse) {
+                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                    cam.yaw   += io.MouseDelta.x * 0.005f;
+                    cam.pitch += io.MouseDelta.y * 0.005f;
+                    cam.pitch = std::clamp(cam.pitch, 0.05f, 1.5f);
+                }
+                cam.distance *= std::pow(0.9f, io.MouseWheel);
+                cam.distance = std::clamp(cam.distance, 10.0f, 2000.0f);
+            }
+
+            // --- Terrain panel ---
+            bool terrainChanged = false, vegChanged = false;
+            ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(400, 0), ImGuiCond_FirstUseEver);
+            ImGui::Begin("Terrain");
+
+            if (walking) {
+                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Walking  (F / Esc to leave)");
+                ImGui::TextDisabled("WASD move  Mouse look  Space jump  Shift sprint");
+            } else if (ImGui::Button("Drop in forest (F)")) {
+                enterWalk();
+            }
+            ImGui::Separator();
+
+            terrainChanged |= ImGui::InputScalar("Seed", ImGuiDataType_U32, &params.seed);
+            ImGui::SameLine();
+            if (ImGui::Button("Random")) { params.seed = seedRng(); terrainChanged = true; }
+
+            if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
+                terrainChanged |= ui::SliderFloat("Noise scale", &params.noiseScale, 0.001f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                terrainChanged |= ui::SliderInt("Octaves", &params.octaves, 1, 10);
+                terrainChanged |= ui::SliderFloat("Persistence", &params.persistence, 0.1f, 0.9f);
+                terrainChanged |= ui::SliderFloat("Lacunarity", &params.lacunarity, 1.5f, 3.5f);
+                terrainChanged |= ui::SliderFloat("Redistribution", &params.redistribution, 0.5f, 4.0f);
+                terrainChanged |= ui::SliderFloat("Height scale", &params.heightScale, 1.0f, 150.0f);
+                terrainChanged |= ui::SliderFloat("Water level", &params.waterLevel, -1.0f, 1.0f);
+                terrainChanged |= ImGui::DragFloat2("Offset", &params.offset.x, 1.0f);
+            }
+            if (ImGui::CollapsingHeader("Vegetation", ImGuiTreeNodeFlags_DefaultOpen)) {
+                vegChanged |= ImGui::Checkbox("Enabled", &vparams.enabled);
+                ImGui::SeparatorText("Forests");
+                vegChanged |= ui::SliderFloat("Coverage", &vparams.forestCoverage, 0.0f, 1.0f);
+                vegChanged |= ui::SliderFloat("Patch scale", &vparams.forestScale, 0.002f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                vegChanged |= ui::SliderFloat("Edge softness", &vparams.forestEdge, 0.0f, 1.0f);
+                vegChanged |= ui::SliderFloat("Clearings", &vparams.clearings, 0.0f, 0.8f);
+                vegChanged |= ui::SliderFloat("Forest density", &vparams.forestDensity, 0.0f, 2.0f);
+                vegChanged |= ui::SliderFloat("Open-land trees", &vparams.openTreeDensity, 0.0f, 3.0f);
+                ImGui::SeparatorText("Ground cover");
+                vegChanged |= ui::SliderFloat("Bushes", &vparams.bushDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Flowers", &vparams.flowerDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Grass", &vparams.grassDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Rocks", &vparams.rockDensity, 0.0f, 3.0f);
+                ui::SliderFloat("Wind", &vparams.sway, 0.0f, 3.0f);
+            }
+            if (ImGui::CollapsingHeader("Mesh")) {
+                terrainChanged |= ui::SliderInt("Resolution", &params.resolution, 16, 1024);
+                terrainChanged |= ui::SliderFloat("Size", &params.size, 50.0f, 1000.0f);
+            }
+            if (ImGui::CollapsingHeader("View")) {
+                ImGui::Checkbox("Wireframe", &wireframe);
+                ui::SliderFloat("Fog density", &fogDensity, 0.0f, 0.01f, "%.4f");
+                ui::SliderFloat("Water clarity", &waterClarity, 0.0f, 1.0f);
+                ui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 6.283f);
+                ui::SliderFloat("Sun elevation", &sunElevation, 0.05f, 1.57f);
+            }
+
+            ImGui::Separator();
+            ImGui::Checkbox("Auto regenerate", &autoRegen);
+            ImGui::SameLine();
+            bool regenClicked = ImGui::Button("Generate");
+            if (ImGui::Button("Reset params")) {
+                params = TerrainParams{};
+                vparams = VegetationParams{};
+                terrainChanged = true;
+            }
+
+            ImGui::Text("%zu terrain triangles | %.0f FPS", terrain.triangleCount(), io.Framerate);
+            for (int k = 0; k < Vegetation::KindCount; ++k) {
+                auto kind = static_cast<Vegetation::Kind>(k);
+                ImGui::Text("%s: %zu", Vegetation::kindName(kind), vegetation.instanceCount(kind));
+                if (k % 3 != 2) ImGui::SameLine();
+            }
+            if (!walking) ImGui::TextDisabled("Drag: orbit   Scroll: zoom   F: walk   Esc: quit");
+            ImGui::End();
+
+            if (regenClicked || (autoRegen && terrainChanged)) terrain.generate(params);
+            if (regenClicked || (autoRegen && (terrainChanged || vegChanged)))
+                vegetation.generate(terrain, vparams);
+
+            // --- Render ---
+            int fbw, fbh;
+            glfwGetFramebufferSize(window, &fbw, &fbh);
+            glViewport(0, 0, fbw, fbh);
+            glClearColor(sky.r, sky.g, sky.b, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            if (fbw > 0 && fbh > 0) {
+                const TerrainParams& tp = terrain.params();
+                float nearZ = walking ? 0.1f : 0.5f;
+                float fov   = walking ? 70.0f : 60.0f;
+                glm::mat4 proj = glm::perspective(glm::radians(fov),
+                                                  static_cast<float>(fbw) / fbh, nearZ, 3000.0f);
+                glm::vec3 eye = walking ? player.eyePosition() : cam.position();
+                glm::mat4 viewProj = proj * (walking ? player.view() : cam.view());
+                glm::vec3 lightDir(std::cos(sunElevation) * std::cos(sunAzimuth),
+                                   std::sin(sunElevation),
+                                   std::cos(sunElevation) * std::sin(sunAzimuth));
+
+                glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+
+                setSceneUniforms(terrainShader, viewProj, lightDir, eye, sky, fogDensity);
+                terrainShader.set("uHeightScale", tp.heightScale);
+                terrainShader.set("uWaterLevel", terrain.waterHeight());
+                terrain.draw();
+
+                setSceneUniforms(vegShader, viewProj, lightDir, eye, sky, fogDensity);
+                vegShader.set("uTime", static_cast<float>(glfwGetTime()));
+                vegetation.draw(vegShader, vparams.sway);
+
+                // Water last: blended over the seabed, no depth writes.
+                setSceneUniforms(waterShader, viewProj, lightDir, eye, sky, fogDensity);
+                waterShader.set("uWaterColor", glm::vec3(0.10f, 0.30f, 0.52f));
+                waterShader.set("uWaterAlpha", 1.0f - waterClarity);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(GL_FALSE);
+                terrain.drawWater();
+                glDepthMask(GL_TRUE);
+                glDisable(GL_BLEND);
+
+                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            }
+
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            glfwSwapBuffers(window);
+        }
+    } // GL objects destroyed while the context is alive
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}
