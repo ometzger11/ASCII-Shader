@@ -25,6 +25,10 @@ constexpr float kBirch = Vegetation::kModeBirch;
 constexpr float kSandTop       = 0.05f;
 constexpr float kIslandSandTop = 0.10f;
 
+// Crab leg-tip footprint (meters at scale 1): legs reach ~0.27 to each side.
+constexpr float kCrabHalfLen = 0.12f;
+constexpr float kCrabHalfWid = 0.25f;
+
 // Number of procedural mesh variants per kind.
 constexpr int kVariants[Vegetation::KindCount] = {
     /*Pine*/ 6, /*Broadleaf*/ 6, /*Bush*/ 4, /*Flower*/ 1, /*Grass*/ 1, /*Rock*/ 5,
@@ -40,6 +44,18 @@ struct Rng {
     float range(float a, float b) { return a + (b - a) * next(); }
     int   below(int n) { return static_cast<int>(m() % static_cast<uint32_t>(n)); }
 };
+
+// Fit an object's footprint to the ground: sample the terrain at the front/back
+// (local +-x, half-length hx) and right/left (local +-z, half-width hz) contact
+// points. Returns pitch (nose up), roll (+z side up) and the mean contact height.
+struct GroundFit { float pitch, roll, y; };
+GroundFit fitGround(const Terrain& t, float x, float z, float yaw, float hx, float hz) {
+    // Matches the vegetation shader's yaw: local +x -> (cos, -sin), local +z -> (sin, cos).
+    glm::vec2 fwd(std::cos(yaw), -std::sin(yaw)), side(std::sin(yaw), std::cos(yaw));
+    auto H = [&](glm::vec2 o) { return t.heightAt(x + o.x, z + o.y); };
+    float hF = H(fwd * hx), hB = H(-fwd * hx), hR = H(side * hz), hL = H(-side * hz);
+    return {std::atan2(hF - hB, 2.0f * hx), std::atan2(hR - hL, 2.0f * hz), 0.25f * (hF + hB + hR + hL)};
+}
 
 float smoothstep(float e0, float e1, float x) {
     float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
@@ -537,6 +553,8 @@ void Vegetation::destroyMeshes() {
 void Vegetation::buildMeshes(uint32_t seed) {
     destroyMeshes();
     const float sway[KindCount] = {0.015f, 0.02f, 0.02f, 0.06f, 0.08f, 0.0f, 0.03f, 0.0f, 0.0f};
+    //                         Pine  Broad  Bush   Flower Grass Rock   Palm  Shell Crab
+    const float ao[KindCount] = {0.9f, 0.85f, 0.45f, 0.0f,  0.4f, 0.35f, 0.5f, 0.0f, 0.0f};
 
     for (int k = 0; k < KindCount; ++k) {
         for (int var = 0; var < kVariants[k]; ++var) {
@@ -545,6 +563,7 @@ void Vegetation::buildMeshes(uint32_t seed) {
 
             Mesh m;
             m.sway = sway[k];
+            m.ao = ao[k];
             m.vertexCount = static_cast<GLsizei>(src.size());
             glGenVertexArrays(1, &m.vao);
             glGenBuffers(1, &m.vbo);
@@ -572,6 +591,9 @@ void Vegetation::buildMeshes(uint32_t seed) {
             glVertexAttribDivisor(4, 1);
             glVertexAttribDivisor(5, 1);
             glVertexAttribDivisor(6, 1);
+            glEnableVertexAttribArray(7); // tilt (pitch, roll)
+            glVertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, sizeof(Instance), (void*)offsetof(Instance, tilt));
+            glVertexAttribDivisor(7, 1);
             glBindVertexArray(0);
 
             meshes_[k].push_back(m);
@@ -663,7 +685,7 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
                     if (h <= waterN + 0.01f) continue;           // never in water
                     glm::vec3 n = terrain.normalAt(x, z);
                     Instance in{{x, y, z}, 1.0f, rng.range(0.0f, 2.0f * kPi),
-                                rng.range(0.85f, 1.15f), 1.0f, 0.0f, glm::vec3(1.0f), variant};
+                                rng.range(0.85f, 1.15f), 1.0f, 0.0f, glm::vec3(1.0f), glm::vec2(0.0f), variant};
                     if (fn(in, h, n.y, roll, rng)) inst[kind].push_back(in);
                 }
             }
@@ -797,12 +819,11 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
             if (roll >= prob) return false;
             in.tint  = shellColors[rng.below(5)];
             in.scale = rng.range(1.2f, 2.2f);                // ~0.15-0.3 m: big enough to spot
-            // Rest on the highest ground under the shell's footprint so no part is buried.
-            const float r = 0.08f * in.scale;
-            float top = in.pos.y;
-            for (glm::vec2 o : {glm::vec2(r, 0), glm::vec2(-r, 0), glm::vec2(0, r), glm::vec2(0, -r)})
-                top = std::max(top, terrain.heightAt(in.pos.x + o.x, in.pos.z + o.y));
-            in.pos.y = top + 0.003f;
+            // Lie flat on the sand: tilt to the ground under the shell's footprint.
+            GroundFit g = fitGround(terrain, in.pos.x, in.pos.z, in.rotation,
+                                    0.07f * in.scale, 0.07f * in.scale);
+            in.tilt  = {g.pitch, g.roll};
+            in.pos.y = g.y + 0.003f;
             return true;
         });
 
@@ -826,6 +847,7 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
             c.scale = in.scale;
             c.variation = in.variation;
             c.bobPhase = static_cast<float>(in.variant % 628u) / 100.0f;
+            c.pitch = c.roll = 0.0f;
             crabs_.push_back(c);
         }
         crabRng_ = seed * 747796405u + 2891336453u;
@@ -995,12 +1017,36 @@ void Vegetation::update(float dt, const Terrain& terrain, const glm::vec3& playe
                     }
                 }
             } else if (c.state == CrabState::BackOff) {
-                c.state = CrabState::Burrowed;                // cornered: dig in
-                c.timer = 2.5f;
+                // Blocked by water/grass: try other escape headings (other side,
+                // then angled). If none work, stand ground and watch instead.
+                const float tries[][2] = {{0.0f, -1.0f}, {0.6f, 1.0f}, {-0.6f, 1.0f},
+                                          {0.6f, -1.0f}, {-0.6f, -1.0f}};
+                bool found = false;
+                for (const auto& t : tries) {
+                    float yaw2 = c.yaw + t[0];
+                    glm::vec2 d2 = t[1] * glm::vec2(std::sin(yaw2), std::cos(yaw2));
+                    if (canStand(c.pos + d2 * 0.4f)) {   // a little room that way
+                        c.targetYaw = yaw2;
+                        c.side = t[1];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    c.state = CrabState::Watch;
+                    c.targetYaw = faceYaw + (rnd() - 0.5f) * 0.9f;
+                    c.timer = 1.0f + rnd();
+                }
             } else {
                 c.side = -c.side;                             // bump into grass/water: go the other way
             }
         }
+
+        // Ground-following tilt from the leg tips (smoothed so grid facets don't jitter it).
+        GroundFit g = fitGround(terrain, c.pos.x, c.pos.y, c.yaw, kCrabHalfLen * c.scale, kCrabHalfWid * c.scale);
+        float k = std::min(1.0f, dt * 10.0f);
+        c.pitch += (g.pitch - c.pitch) * k;
+        c.roll  += (g.roll  - c.roll)  * k;
 
         float targetDepth = c.state == CrabState::Burrowed ? 1.0f : 0.0f;
         float rate = c.state == CrabState::Burrowed ? 2.5f : 1.2f;   // dig fast, emerge slowly
@@ -1017,8 +1063,15 @@ void Vegetation::uploadCrabs(const Terrain& terrain) {
         bool moving = c.state == CrabState::Walk || c.state == CrabState::BackOff;
         float bob  = moving ? std::abs(std::sin(time_ * 22.0f + c.bobPhase)) * 0.012f * c.scale : 0.0f;
         float sink = c.depth * 0.26f * c.scale;              // crab is ~0.2 m tall at scale 1
-        data.push_back({{c.pos.x, terrain.heightAt(c.pos.x, c.pos.y) + bob - sink, c.pos.y},
-                        c.scale, c.yaw, c.variation, 1.0f, 0.0f, glm::vec3(1.0f), 0u});
+        // Sit at the mean height of the leg tips so all feet stay planted.
+        float groundY = fitGround(terrain, c.pos.x, c.pos.y, c.yaw,
+                                  kCrabHalfLen * c.scale, kCrabHalfWid * c.scale).y;
+        // Wiggle side to side while digging in / climbing out so it reads as digging.
+        float digging = (c.depth > 0.01f && c.depth < 0.99f) ? 1.0f : 0.0f;
+        float wiggle  = digging * std::sin(time_ * 38.0f + c.bobPhase) * 0.18f;
+        data.push_back({{c.pos.x, groundY + bob - sink, c.pos.y},
+                        c.scale, c.yaw + wiggle, c.variation, 1.0f, 0.0f, glm::vec3(1.0f),
+                        glm::vec2(c.pitch, c.roll), 0u});
     }
     Mesh& m = meshes_[Crab][0];
     m.instanceCount = static_cast<GLsizei>(data.size());
@@ -1033,6 +1086,7 @@ void Vegetation::draw(const Shader& shader, float swayStrength) const {
         for (const Mesh& m : list) {
             if (m.instanceCount == 0) continue;
             shader.set("uSway", m.sway * swayStrength);
+            shader.set("uAoHeight", m.ao);
             glBindVertexArray(m.vao);
             glDrawArraysInstanced(GL_TRIANGLES, 0, m.vertexCount, m.instanceCount);
         }

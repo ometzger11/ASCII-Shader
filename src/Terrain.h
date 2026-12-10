@@ -33,6 +33,8 @@ public:
     void generate(const TerrainParams& p);
     void draw() const;      // land + seabed
     void drawWater() const; // water surface grid (draw after opaque geometry, blended)
+    // Raw ground height (seabed included) as an R32F texture, for water depth effects.
+    void bindHeightTexture(int unit) const;
 
     // Height at world (x, z), bilinear on the grid; water counts as a flat surface.
     float heightAt(float x, float z) const;
@@ -64,5 +66,6 @@ private:
     int islandCount_ = 0;
     GLuint vao_ = 0, vbo_ = 0, ebo_ = 0;
     GLuint waterVao_ = 0, waterVbo_ = 0, waterEbo_ = 0;
+    GLuint heightTex_ = 0;
     GLsizei indexCount_ = 0, waterIndexCount_ = 0;
 };

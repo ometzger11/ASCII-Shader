@@ -36,7 +36,8 @@ std::string cppFloat(float v) {
 // All current settings as default-member lines matching the header structs.
 std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
                          float fog, float clarity, float sunAz, float sunEl,
-                         float tide, float waves) {
+                         float tide, float waves, float foam, float swell, float chop,
+                         int sunStyle, float sunSize, bool shadows, float shadowRange) {
     std::string out;
     char line[160];
     auto f = [&](const char* name, float val) {
@@ -91,6 +92,14 @@ std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
     f("sunElevation", sunEl);
     f("tideAmount", tide);
     f("waveAmount", waves);
+    f("foamAmount", foam);
+    f("swellAmount", swell);
+    f("chopAmount", chop);
+    std::snprintf(line, sizeof(line), "    int   sunStyle        = %d;\n", sunStyle);
+    out += line;
+    f("sunSize", sunSize);
+    out += std::string("    bool  shadowsOn       = ") + (shadows ? "true" : "false") + ";\n";
+    f("shadowRange", shadowRange);
     return out;
 }
 
@@ -121,6 +130,62 @@ void setSceneUniforms(const Shader& s, const glm::mat4& viewProj, const glm::vec
     s.set("uSkyColor", sky);
     s.set("uFogDensity", fog);
 }
+
+// Shadow-map uniforms shared by every lit shader (shadow map is bound to unit 1).
+void setShadowUniforms(const Shader& s, const glm::mat4& lightViewProj, bool on, float texelWorld) {
+    s.set("uShadowMap", 1);
+    s.set("uLightViewProj", lightViewProj);
+    s.set("uShadowOn", on ? 1.0f : 0.0f);
+    s.set("uShadowTexel", texelWorld);
+}
+
+// Directional-light shadow map: a depth texture rendered from the sun.
+struct ShadowMap {
+    static constexpr int kSize = 4096;
+    GLuint fbo = 0, tex = 0;
+
+    bool create() {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, kSize, kSize, 0,
+                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);   // + compare = HW PCF
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return ok;
+    }
+    void destroy() {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (tex) glDeleteTextures(1, &tex);
+    }
+
+    // Orthographic light camera covering a square of half-size `radius` around `center`.
+    // Snapped to whole texels so shadows don't shimmer as the camera moves.
+    static glm::mat4 lightViewProj(const glm::vec3& lightDir, const glm::vec3& center, float radius) {
+        glm::vec3 L = glm::normalize(lightDir);
+        glm::vec3 up = std::abs(L.y) > 0.99f ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
+        glm::mat4 view = glm::lookAt(center + L * 800.0f, center, up);
+        glm::mat4 proj = glm::ortho(-radius, radius, -radius, radius, 1.0f, 1600.0f);
+        glm::vec4 o = proj * view * glm::vec4(0, 0, 0, 1);
+        o *= kSize * 0.5f;
+        glm::vec2 off = (glm::round(glm::vec2(o)) - glm::vec2(o)) * (2.0f / kSize);
+        proj[3][0] += off.x;
+        proj[3][1] += off.y;
+        return proj * view;
+    }
+};
 
 } // namespace
 
@@ -154,6 +219,14 @@ int main() {
         Shader terrainShader(shaders::kTerrainVS, shaders::kTerrainFS);
         Shader vegShader(shaders::kVegetationVS, shaders::kVegetationFS);
         Shader waterShader(shaders::kWaterVS, shaders::kWaterFS);
+        Shader skyShader(shaders::kSkyVS, shaders::kSkyFS);
+        // Depth-only versions for the shadow pass (same vertex shaders, so wind/tilt match).
+        Shader terrainDepthShader(shaders::kTerrainVS, shaders::kDepthFS);
+        Shader vegDepthShader(shaders::kVegetationVS, shaders::kDepthFS);
+        ShadowMap shadowMap;
+        if (!shadowMap.create()) std::fprintf(stderr, "Shadow map framebuffer incomplete\n");
+        GLuint skyVao = 0;                  // core profile needs a VAO bound to draw
+        glGenVertexArrays(1, &skyVao);
 
         TerrainParams params;
         VegetationParams vparams;
@@ -165,13 +238,21 @@ int main() {
         OrbitCamera cam;
         bool  autoRegen = true;
         bool  wireframe = false;
-        float fogDensity = 0.0025f;
-        float waterClarity = 0.25f; // 0 = opaque, 1 = fully see-through (straight down)
-        float tideAmount = 0.6f;    // meters the water rises/falls over a slow tide cycle
-        float waveAmount = 0.15f;   // meters of rolling wave height
+        float fogDensity = 0.002f;
+        float waterClarity = 0.5f;  // 0 = opaque, 1 = fully see-through (straight down)
+        float tideAmount = 0.72f;   // meters the water rises/falls over a slow tide cycle
+        float waveAmount = 0.4f;    // meters of rolling wave height
+        float foamAmount = 1.2f;    // surf/shore foam on the water (0 none .. 2 lots)
+        int   sunStyle = 1;             // 0 = cartoon, 1 = realistic
+        float sunSize  = 0.06f;         // angular radius (radians)
+        float swellAmount = 4.0f;   // open-ocean wave height as a multiple of shore waves
+        float chopAmount  = 1.0f;   // crest sharpening in open water
+        bool  shadowsOn   = true;
+        float shadowRange = 110.0f; // half-size (m) of the shadowed area around you when walking
         float sunAzimuth = 0.8f, sunElevation = 0.7f;
         double copiedUntil = 0.0;   // show "Copied!" until this time
-        const glm::vec3 sky(0.55f, 0.72f, 0.90f);
+        const glm::vec3 sky(0.70f, 0.82f, 0.94f);      // horizon color (also fog)
+        const glm::vec3 zenith(0.36f, 0.58f, 0.88f);
         std::mt19937 seedRng(std::random_device{}());
 
         // --- Walk mode ---
@@ -320,12 +401,19 @@ int main() {
             }
             if (ImGui::CollapsingHeader("View")) {
                 ImGui::Checkbox("Wireframe", &wireframe);
+                ImGui::Checkbox("Shadows", &shadowsOn);
+                ui::SliderFloat("Shadow range", &shadowRange, 30.0f, 400.0f, "%.0f m");
                 ui::SliderFloat("Fog density", &fogDensity, 0.0f, 0.01f, "%.4f");
                 ui::SliderFloat("Water clarity", &waterClarity, 0.0f, 1.0f);
                 ui::SliderFloat("Tide", &tideAmount, 0.0f, 3.0f, "%.2f m");
                 ui::SliderFloat("Waves", &waveAmount, 0.0f, 1.0f, "%.2f m");
+                ui::SliderFloat("Foam", &foamAmount, 0.0f, 2.0f);
+                ui::SliderFloat("Ocean swell", &swellAmount, 1.0f, 8.0f);
+                ui::SliderFloat("Choppiness", &chopAmount, 0.0f, 2.0f);
                 ui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 6.283f);
                 ui::SliderFloat("Sun elevation", &sunElevation, 0.05f, 1.57f);
+                ImGui::Combo("Sun style", &sunStyle, "Cartoon\0Realistic\0");
+                ui::SliderFloat("Sun size", &sunSize, 0.01f, 0.2f);
             }
 
             ImGui::Separator();
@@ -341,7 +429,8 @@ int main() {
             if (ImGui::Button("Copy params")) {
                 ImGui::SetClipboardText(paramsAsCode(params, vparams, fogDensity, waterClarity,
                                                      sunAzimuth, sunElevation, tideAmount,
-                                                     waveAmount).c_str());
+                                                     waveAmount, foamAmount, swellAmount, chopAmount,
+                                                     sunStyle, sunSize, shadowsOn, shadowRange).c_str());
                 copiedUntil = glfwGetTime() + 2.0;
             }
             if (glfwGetTime() < copiedUntil) {
@@ -381,9 +470,55 @@ int main() {
                                    std::sin(sunElevation),
                                    std::cos(sunElevation) * std::sin(sunAzimuth));
 
+                // ---- Shadow pass: depth from the sun around the camera's focus ----
+                glm::vec3 focus = walking ? player.eyePosition() : cam.target;
+                float radius = walking ? shadowRange
+                                       : std::clamp(cam.distance * 0.9f, 40.0f, std::max(shadowRange, 400.0f));
+                glm::mat4 lightVP = ShadowMap::lightViewProj(lightDir, focus, radius);
+                float texelWorld = 2.0f * radius / ShadowMap::kSize;
+                if (shadowsOn) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, shadowMap.fbo);
+                    glViewport(0, 0, ShadowMap::kSize, ShadowMap::kSize);
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                    glEnable(GL_POLYGON_OFFSET_FILL);
+                    glPolygonOffset(2.0f, 4.0f);
+                    terrainDepthShader.use();
+                    terrainDepthShader.set("uViewProj", lightVP);
+                    terrain.draw();
+                    vegDepthShader.use();
+                    vegDepthShader.set("uViewProj", lightVP);
+                    vegDepthShader.set("uTime", static_cast<float>(glfwGetTime()));
+                    vegetation.draw(vegDepthShader, vparams.sway);
+                    glDisable(GL_POLYGON_OFFSET_FILL);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    glViewport(0, 0, fbw, fbh);
+                }
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, shadowMap.tex);
+                glActiveTexture(GL_TEXTURE0);
+
+                // Sky first: behind everything, no depth writes.
+                glDepthMask(GL_FALSE);
+                glDisable(GL_DEPTH_TEST);
+                skyShader.use();
+                skyShader.set("uInvViewProj", glm::inverse(viewProj));
+                skyShader.set("uCameraPos", eye);
+                skyShader.set("uSunDir", lightDir);
+                skyShader.set("uHorizon", sky);
+                skyShader.set("uZenith", zenith);
+                skyShader.set("uSunSize", sunSize);
+                skyShader.set("uSunStyle", sunStyle);
+                skyShader.set("uTime", static_cast<float>(glfwGetTime()));
+                glBindVertexArray(skyVao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+                glEnable(GL_DEPTH_TEST);
+                glDepthMask(GL_TRUE);
+
                 glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
 
                 setSceneUniforms(terrainShader, viewProj, lightDir, eye, sky, fogDensity);
+                setShadowUniforms(terrainShader, lightVP, shadowsOn, texelWorld);
                 terrainShader.set("uHeightScale", tp.heightScale);
                 terrainShader.set("uWaterLevel", terrain.waterHeight());
                 terrainShader.set("uTime", static_cast<float>(glfwGetTime()));
@@ -392,16 +527,25 @@ int main() {
                 terrain.draw();
 
                 setSceneUniforms(vegShader, viewProj, lightDir, eye, sky, fogDensity);
+                setShadowUniforms(vegShader, lightVP, shadowsOn, texelWorld);
                 vegShader.set("uTime", static_cast<float>(glfwGetTime()));
                 vegetation.draw(vegShader, vparams.sway);
 
                 // Water last: blended over the seabed, no depth writes.
                 setSceneUniforms(waterShader, viewProj, lightDir, eye, sky, fogDensity);
+                setShadowUniforms(waterShader, lightVP, shadowsOn, texelWorld);
                 waterShader.set("uWaterColor", glm::vec3(0.10f, 0.30f, 0.52f));
                 waterShader.set("uWaterAlpha", 1.0f - waterClarity);
                 waterShader.set("uTime", static_cast<float>(glfwGetTime()));
                 waterShader.set("uTide", tideAmount);
                 waterShader.set("uWave", waveAmount);
+                waterShader.set("uFoam", foamAmount);
+                waterShader.set("uSwell", swellAmount);
+                waterShader.set("uChop", chopAmount);
+                waterShader.set("uHeightTex", 0);
+                waterShader.set("uTerrainSize", tp.size);
+                waterShader.set("uGridN", static_cast<float>(std::max(2, tp.resolution)));
+                terrain.bindHeightTexture(0);
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 glDepthMask(GL_FALSE);
@@ -416,6 +560,8 @@ int main() {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
         }
+        glDeleteVertexArrays(1, &skyVao);
+        shadowMap.destroy();
     } // GL objects destroyed while the context is alive
 
     ImGui_ImplOpenGL3_Shutdown();

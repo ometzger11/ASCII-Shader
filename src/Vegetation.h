@@ -79,6 +79,7 @@ public:
         float     stretch;   // horizontal (xz) scale relative to height
         float     lean;      // shear: x offset per unit height
         glm::vec3 tint;      // leaf tint / petal color
+        glm::vec2 tilt;      // x = pitch (nose up, about local z), y = roll (+z side up, about local x)
         uint32_t  variant;   // which mesh variant (CPU only; ignored by the shader)
     };
 
@@ -88,6 +89,7 @@ private:
         GLsizei vertexCount = 0;
         GLsizei instanceCount = 0;
         float   sway = 0.0f;
+        float   ao = 0.0f;   // model height over which it brightens from dark base (0 = off)
     };
 
     enum class CrabState { Idle, Walk, Watch, BackOff, Burrowed };
@@ -103,6 +105,7 @@ private:
         CrabState state;
         float scale, variation;
         float bobPhase;
+        float pitch, roll;  // smoothed ground-following tilt
     };
 
     void buildMeshes(uint32_t seed);

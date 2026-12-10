@@ -6,6 +6,7 @@
 #include <cstddef>
 
 Terrain::~Terrain() {
+    if (heightTex_) glDeleteTextures(1, &heightTex_);
     if (waterEbo_) glDeleteBuffers(1, &waterEbo_);
     if (waterVbo_) glDeleteBuffers(1, &waterVbo_);
     if (waterVao_) glDeleteVertexArrays(1, &waterVao_);
@@ -95,6 +96,22 @@ void Terrain::generate(const TerrainParams& p) {
 
     upload(verts, idx);
     buildWater(half, waterH);
+
+    // Heightmap texture (texel (x, z) = grid vertex (x, z)), sampled by the water shader.
+    if (!heightTex_) glGenTextures(1, &heightTex_);
+    glBindTexture(GL_TEXTURE_2D, heightTex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, n, n, 0, GL_RED, GL_FLOAT, raw.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void Terrain::bindHeightTexture(int unit) const {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, heightTex_);
 }
 
 // Label connected land regions (4-neighbour flood fill). A region is an island if

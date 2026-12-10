@@ -50,6 +50,9 @@ Shader::~Shader() { glDeleteProgram(program_); }
 void Shader::set(const char* name, float v) const {
     glUniform1f(glGetUniformLocation(program_, name), v);
 }
+void Shader::set(const char* name, int v) const {
+    glUniform1i(glGetUniformLocation(program_, name), v);
+}
 void Shader::set(const char* name, const glm::vec3& v) const {
     glUniform3fv(glGetUniformLocation(program_, name), 1, glm::value_ptr(v));
 }
