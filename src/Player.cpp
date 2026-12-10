@@ -33,13 +33,15 @@ glm::mat4 Player::view() const {
 }
 
 void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGrid& obstacles,
-                    float dt, bool keyboardEnabled) {
-    // --- Mouse look ---
+                    float dt, bool keyboardEnabled, bool mouseLook) {
+    // --- Mouse look (paused while the cursor is free for the menu) ---
     double mx, my;
     glfwGetCursorPos(window, &mx, &my);
-    yaw_   += static_cast<float>(mx - lastX_) * sensitivity;
-    pitch_ -= static_cast<float>(my - lastY_) * sensitivity;
-    pitch_  = std::clamp(pitch_, -1.55f, 1.55f);
+    if (mouseLook) {
+        yaw_   += static_cast<float>(mx - lastX_) * sensitivity;
+        pitch_ -= static_cast<float>(my - lastY_) * sensitivity;
+        pitch_  = std::clamp(pitch_, -1.55f, 1.55f);
+    }
     lastX_ = mx;
     lastY_ = my;
 

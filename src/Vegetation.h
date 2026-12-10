@@ -33,11 +33,14 @@ struct VegetationParams {
     float palmDensity     = 1.0f;
     float shellDensity    = 1.0f;
     float crabDensity     = 1.0f;
+
+    // Wildlife
+    float deerDensity     = 1.0f;   // herds of deer roaming the grassland
 };
 
 class Vegetation {
 public:
-    enum Kind { Pine, Broadleaf, Bush, Flower, Grass, Rock, Palm, Shell, Crab, KindCount };
+    enum Kind { Pine, Broadleaf, Bush, Flower, Grass, Rock, Palm, Shell, Crab, Deer, KindCount };
 
     Vegetation() = default;
     ~Vegetation();
@@ -46,7 +49,7 @@ public:
 
     // (Re)builds the procedural mesh variants when the seed changes; scatters instances.
     void generate(const Terrain& terrain, const VegetationParams& p);
-    // Per-frame animation (crabs). `player` is used to make crabs flee.
+    // Per-frame animation (crabs, deer). `player` is used to make animals flee.
     void update(float dt, const Terrain& terrain, const glm::vec3& player);
     // Shader must already be bound with camera/light uniforms set.
     void draw(const Shader& shader, float swayStrength) const;
@@ -56,6 +59,8 @@ public:
 
     // Base positions of all trees (pines + broadleaf) from the last generate().
     const std::vector<glm::vec3>& treePositions() const { return treePositions_; }
+    // Current deer positions (ground level).
+    std::vector<glm::vec3> deerPositions() const;
     // Trunks and rocks, for player collision.
     const ColliderGrid& colliders() const { return colliders_; }
 
@@ -64,6 +69,7 @@ public:
     static constexpr float kModeTint  = 1.0f; // replaced by the instance tint (flower petals)
     static constexpr float kModeLeaf  = 2.0f; // color * instance tint * variation (foliage)
     static constexpr float kModeBirch = 3.0f; // plain + procedural dark birch marks in the shader
+    static constexpr float kModeSpots = 4.0f; // plain + procedural pale fawn spots in the shader
 
     struct Vertex {
         glm::vec3 pos;
@@ -108,7 +114,38 @@ private:
         float pitch, roll;  // smoothed ground-following tilt
     };
 
+    // Deer: a herd wanders; each deer follows its spot in the herd, grazing in between.
+    enum class DeerState { Graze, Stand, Walk, Watch, Flee };
+    enum class DeerType { Doe, Buck, Fawn };
+    struct Herd {
+        glm::vec2 center, target;
+        float timer;       // time until a new wander target
+        float rush;        // >0: herd is fleeing (center moves fast)
+    };
+    struct DeerAgent {
+        glm::vec2 pos;
+        float yaw, targetYaw;
+        int   herd;
+        glm::vec2 offset;  // spot relative to the herd center
+        DeerState state;
+        DeerType  type;
+        float timer;       // time left in the current state
+        float speed;       // current ground speed (eased)
+        float gait;        // leg cycle phase
+        float neck, head;  // current neck pitch and head pitch (relative to neck)
+        float liftTimer;   // while grazing: time until the head comes up for a look
+        float bodyPitch;   // smoothed ground-following pitch
+        float noticeTimer; // reaction delay once the player is near (<0 = not noticed)
+        float calmTimer;   // after a look, ignore the player for this long
+        float scale, variation, phase;
+    };
+
     void buildMeshes(uint32_t seed);
+    void updateDeer(float dt, const Terrain& terrain, glm::vec2 player, glm::vec2 playerVel);
+    void uploadDeer(const Terrain& terrain);
+    bool deerCanStand(const Terrain& terrain, glm::vec2 q) const;
+    // True if a circle at q (radius r) overlaps a tree trunk or rock.
+    bool hitsObstacle(glm::vec2 q, float r) const;
     void destroyMeshes();
     bool onBeach(const Terrain& terrain, float x, float z) const;
     void uploadCrabs(const Terrain& terrain);
@@ -120,6 +157,9 @@ private:
     ColliderGrid colliders_;
     std::vector<CrabAgent> crabs_;
     uint32_t crabRng_ = 1;
+    std::vector<Herd> herds_;
+    std::vector<DeerAgent> deer_;
+    uint32_t deerRng_ = 1;
     float time_ = 0.0f;
     glm::vec2 lastPlayer_{1e6f};
     bool hasLastPlayer_ = false;

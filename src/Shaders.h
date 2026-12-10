@@ -155,9 +155,11 @@ in float vIsland;
 uniform float uHeightScale;
 uniform float uWaterLevel;   // world height of the still water surface
 
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 ObjId;   // object ID / 255 (see AsciiPass.h)
 
 void main() {
+    ObjId = vec4(1.0 / 255.0, 0.0, 0.0, 1.0);
     vec3 n = normalize(vNormal);
     float h = vPos.y / uHeightScale;          // roughly [-1, 1]
     float slope = 1.0 - n.y;                  // 0 flat, 1 vertical
@@ -238,7 +240,8 @@ in float vDeep;
 uniform vec3      uWaterColor;
 uniform float     uWaterAlpha;
 uniform float     uFoam;         // foam amount (0 = none, 1 = normal, 2 = lots)
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 ObjId;   // object ID / 255 (see AsciiPass.h)
 
 float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vnoise(vec2 p) {                 // smooth value noise, breaks foam into wisps
@@ -249,6 +252,7 @@ float vnoise(vec2 p) {                 // smooth value noise, breaks foam into w
 }
 
 void main() {
+    ObjId = vec4(2.0 / 255.0, 0.0, 0.0, 1.0);
     vec3 n = normalize(vNormal);
     vec3 v = normalize(uCameraPos - vPos);
 
@@ -391,11 +395,14 @@ in vec3 vColor;
 in vec3 vLocal;
 flat in float vMode;
 
-out vec4 FragColor;
+uniform float uObjectId;   // 10 + Vegetation::Kind
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 ObjId;   // object ID / 255 (see AsciiPass.h)
 
 float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 
-// Birch bark: short dark horizontal dashes (lenticels) + darker base.
+// Birch bark: short dark horizontal dashes (lenticels). (No dark base band: with tree
+// AO it fell below the ASCII black cutoff and the trunk bottom turned black.)
 float birchMarks(vec3 p) {
     float ang = atan(p.z, p.x);                       // around the trunk
     vec2 g = vec2(ang * 2.5, p.y * 38.0);             // cells: wide around, thin vertically
@@ -405,15 +412,33 @@ float birchMarks(vec3 p) {
     float dash = step(0.72, h)
                * step(abs(f.y - 0.5), 0.16)
                * step(abs(f.x - 0.5), halfLen);
-    float base = (1.0 - smoothstep(0.0, 0.14, p.y)) * 0.7;
-    return max(dash, base);
+    return dash;
+}
+
+// Fawn spots: rows of pale dots along the upper flanks of the deer barrel
+// (barrel centered at y = 0.95 in model space; see makeDeerBody).
+float fawnSpots(vec3 p) {
+    vec3 q = p - vec3(0.0, 0.95, 0.0);
+    float ang = atan(q.y, abs(q.z));                  // 0 = flank, pi/2 = spine
+    if (ang < 0.2 || ang > 1.3 || abs(q.x) > 0.45) return 0.0;
+    vec2 g = vec2(q.x * 9.0, ang * 4.0);
+    g.x += floor(g.y) * 0.5;                          // stagger alternate rows
+    vec2 cell = floor(g), f = fract(g) - 0.5;
+    float h = hash2(cell + (q.z > 0.0 ? 0.0 : 31.0));
+    if (h < 0.2) return 0.0;
+    vec2 jit = (vec2(hash2(cell + 5.0), hash2(cell + 9.0)) - 0.5) * 0.25;
+    float d = length((f - jit) * vec2(1.0, 1.2));
+    float r = 0.2 + 0.08 * h;
+    return 1.0 - smoothstep(r - 0.04, r, d);
 }
 
 uniform float uAoHeight;   // >0: darken toward the base of the model (model-space height)
 
 void main() {
+    ObjId = vec4(uObjectId / 255.0, 0.0, 0.0, 1.0);
     vec3 col = vColor;
-    if (vMode > 2.5) col = mix(col, vec3(0.08, 0.07, 0.06), birchMarks(vLocal));
+    if (vMode > 2.5 && vMode < 3.5) col = mix(col, vec3(0.08, 0.07, 0.06), birchMarks(vLocal));
+    if (vMode > 3.5) col = mix(col, vec3(0.93, 0.89, 0.80), fawnSpots(vLocal));
     // Cheap ambient occlusion: dense foliage/rock is darker low down and inside.
     if (uAoHeight > 0.0) col *= mix(0.55, 1.0, smoothstep(-0.05, uAoHeight, vLocal.y));
     FragColor = vec4(shade(col, vNormal, vPos), 1.0);
@@ -442,9 +467,11 @@ uniform vec3  uZenith;
 uniform float uSunSize;      // angular radius of the disc (radians)
 uniform int   uSunStyle;     // 0 = cartoon, 1 = realistic
 uniform float uTime;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 ObjId;   // object ID / 255 (see AsciiPass.h)
 
 void main() {
+    ObjId = vec4(0.0 / 255.0, 0.0, 0.0, 1.0);
     vec4 far = uInvViewProj * vec4(vNdc, 1.0, 1.0);
     vec3 dir = normalize(far.xyz / far.w - uCameraPos);
 
@@ -483,6 +510,221 @@ void main() {
         col = mix(col, vec3(1.0, 0.98, 0.9), disc);
     }
     FragColor = vec4(col, 1.0);
+}
+)";
+
+// ---- ASCII post-process (fullscreen passes; use kSkyVS as the vertex shader) ----
+
+// Edge pass (full resolution): finds depth edges and their direction.
+// Detection uses the Laplacian of inverse depth, which is zero on any flat surface
+// (even a steep slope seen at a grazing angle), so only silhouettes and creases show.
+// Direction comes from the Sobel gradient. Output: 0 = no edge, else (bin + 1) / 4,
+// bins 0 '|', 1 '\', 2 '_', 3 '/'.
+inline const char* kAsciiEdgeFS = R"(#version 330 core
+uniform sampler2D uDepth;
+uniform float uNear;
+uniform float uFar;
+uniform float uThreshold;
+uniform float uMaxDist;      // no edges on surfaces farther than this (meters along view)
+uniform sampler2D uIds;      // object IDs (R8, id / 255)
+uniform int   uNoEdgeIds[8]; // objects with these IDs never make edges (grass, flowers, crabs, deer, water); -1 = unused
+out vec4 FragColor;
+bool noEdge(ivec2 q) {
+    int id = int(texelFetch(uIds, q, 0).r * 255.0 + 0.5);
+    for (int i = 0; i < 8; ++i)
+        if (id == uNoEdgeIds[i]) return true;
+    return false;
+}
+float invDepth(ivec2 q) {
+    float z = texelFetch(uDepth, q, 0).r * 2.0 - 1.0;
+    float lin = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+    return 1.0 / lin;
+}
+// Neighbor's inverse depth; no-edge objects are treated as if they weren't there
+// (they take the center's value), so they neither make edges nor cause them.
+float nb(ivec2 q, float c) {
+    q = clamp(q, ivec2(0), textureSize(uDepth, 0) - 1);
+    return noEdge(q) ? c : invDepth(q);
+}
+void main() {
+    ivec2 q = ivec2(gl_FragCoord.xy);
+    if (noEdge(q)) { FragColor = vec4(0.0); return; }
+    float c = invDepth(q);
+    float tl = nb(q + ivec2(-1, 1), c), t = nb(q + ivec2(0, 1), c), tr = nb(q + ivec2(1, 1), c);
+    float l  = nb(q + ivec2(-1, 0), c),                             r  = nb(q + ivec2(1, 0), c);
+    float bl = nb(q + ivec2(-1,-1), c), b = nb(q + ivec2(0,-1), c), br = nb(q + ivec2(1,-1), c);
+    if (1.0 / c > uMaxDist) { FragColor = vec4(0.0); return; }
+    float lap = abs(l + r + t + b - 4.0 * c) / c;
+    if (lap < uThreshold) { FragColor = vec4(0.0); return; }
+    float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+    float gy = (tl + 2.0 * t + tr) - (bl + 2.0 * b + br);   // y up
+    float a = atan(gy, gx);
+    if (a < 0.0) a += 3.14159265;
+    int bin = int(floor(a / 0.78539816 + 0.5)) % 4;
+    FragColor = vec4(float(bin + 1) / 4.0, 0.0, 0.0, 1.0);
+}
+)";
+
+// Pass 1: one fragment per character cell, from a 4x4 grid of scene samples.
+// rgb = the cell's color by vote: each sample votes for the samples similar to it,
+//       and the winning group's average wins (so edges don't blend into mud).
+// a   = average luminance of all samples (picks the glyph).
+// Second output: the cell's edge direction by vote of its edge pixels (0 = none).
+// Cell (c, r) is counted from the top-left of the screen.
+inline const char* kAsciiCellFS = R"(#version 330 core
+uniform sampler2D uScene;
+uniform sampler2D uEdges;
+uniform sampler2D uDepth;
+uniform float uNear;
+uniform float uFar;
+uniform vec2  uScreenPx;   // framebuffer size in pixels
+uniform vec2  uCellPx;     // cell size in pixels
+uniform float uVoteTol;    // max color distance for two samples to agree
+uniform int   uEdgeOn;
+uniform float uEdgeMinFrac; // share of the cell's pixels that must be edge pixels
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 EdgeOut;
+float linDepth(ivec2 g) {
+    float z = texelFetch(uDepth, g, 0).r * 2.0 - 1.0;
+    return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+}
+void main() {
+    EdgeOut = vec4(0.0);
+    bool isEdge = false;
+    vec3 edgeColor = vec3(0.0);
+    if (uEdgeOn == 1) {
+        ivec2 origin = ivec2(floor(gl_FragCoord.xy) * uCellPx);   // top-left pixel coords
+        ivec2 cpx = ivec2(uCellPx);
+        ivec2 lim = ivec2(uScreenPx);
+        int counts[4] = int[4](0, 0, 0, 0);
+        float zMin = 1e9;
+        for (int y = 0; y < cpx.y; ++y)
+            for (int x = 0; x < cpx.x; ++x) {
+                ivec2 p = origin + ivec2(x, y);
+                if (p.x >= lim.x || p.y >= lim.y) continue;
+                ivec2 g = ivec2(p.x, lim.y - 1 - p.y);              // GL (bottom-left) coords
+                int e = int(texelFetch(uEdges, g, 0).r * 4.0 + 0.5);
+                if (e > 0) { counts[e - 1] += 1; zMin = min(zMin, linDepth(g)); }
+            }
+        int total = counts[0] + counts[1] + counts[2] + counts[3];
+        if (float(total) >= uEdgeMinFrac * float(cpx.x * cpx.y)) {
+            int best = 0;
+            for (int i = 1; i < 4; ++i) if (counts[i] > counts[best]) best = i;
+            EdgeOut = vec4(float(best + 1), 0.0, 0.0, 1.0);
+            // Color = the object being outlined: average of the edge pixels on the near side.
+            vec3 sum = vec3(0.0);
+            float n = 0.0;
+            for (int y = 0; y < cpx.y; ++y)
+                for (int x = 0; x < cpx.x; ++x) {
+                    ivec2 p = origin + ivec2(x, y);
+                    if (p.x >= lim.x || p.y >= lim.y) continue;
+                    ivec2 g = ivec2(p.x, lim.y - 1 - p.y);
+                    if (texelFetch(uEdges, g, 0).r < 0.1) continue;
+                    if (linDepth(g) > zMin * 1.05 + 0.2) continue;
+                    sum += texelFetch(uScene, g, 0).rgb;
+                    n += 1.0;
+                }
+            isEdge = n > 0.0;
+            edgeColor = sum / max(n, 1.0);
+        }
+    }
+
+    vec2 cell = floor(gl_FragCoord.xy);
+    vec3 s[16];
+    float lum = 0.0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            vec2 p = (cell + (vec2(x, y) + 0.5) / 4.0) * uCellPx;   // top-left pixel coords
+            p = min(p, uScreenPx - 0.5);
+            vec3 c = texture(uScene, vec2(p.x, uScreenPx.y - p.y) / uScreenPx).rgb;
+            s[y * 4 + x] = c;
+            lum += dot(c, vec3(0.2126, 0.7152, 0.0722));
+        }
+    int best = 0, bestVotes = -1;
+    for (int i = 0; i < 16; ++i) {
+        int votes = 0;
+        for (int j = 0; j < 16; ++j)
+            votes += int(distance(s[i], s[j]) < uVoteTol);
+        if (votes > bestVotes) { bestVotes = votes; best = i; }
+    }
+    vec3 sum = vec3(0.0);
+    float n = 0.0;
+    for (int j = 0; j < 16; ++j) {
+        float w = float(distance(s[best], s[j]) < uVoteTol);
+        sum += s[j] * w;
+        n += w;
+    }
+    FragColor = vec4(isEdge ? edgeColor : sum / n, lum / 16.0);
+}
+)";
+
+// Pass 2: draw each cell's glyph. The glyph is picked from a luminance ramp of
+// atlas tiles; the brightest tile can be a solid block.
+inline const char* kAsciiGlyphFS = R"(#version 330 core
+uniform sampler2D uCells;    // one texel per cell (average scene color)
+uniform sampler2D uAtlas;    // R8, glyph tiles side by side, row 0 = top of glyph
+uniform sampler2D uCellEdges; // per cell: 0 = no edge, else edge bin + 1
+uniform int   uEdgeTiles[4]; // atlas tiles for | \ _ /
+uniform vec2  uScreenPx;
+uniform ivec2 uCellPx;
+uniform int   uRamp[64];     // atlas tile index per ramp step, dark -> bright
+uniform int   uRampLen;
+uniform float uExposure;
+uniform float uGamma;
+uniform int   uHasSquare;    // last ramp entry is the filled square
+uniform float uSquareAt;     // brightness at/above which a cell gets the square
+uniform float uBlankBelow;   // only cells darker than this get the first glyph (space)
+uniform int   uMode;         // 1 = ASCII only, 2 = full color
+uniform int   uColorGlyphs;  // ASCII only: 1 = glyphs take the cell's voted color
+uniform vec3  uFg;
+uniform vec3  uBg;
+uniform float uBgDim;        // full color: background brightness (1 = true scene color)
+uniform float uContrast;     // full color: how far the glyph color departs from the background
+out vec4 FragColor;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.x, uScreenPx.y - gl_FragCoord.y);   // top-left origin
+    ivec2 cell = p / uCellPx;
+    ivec2 local = p - cell * uCellPx;
+    vec4 cellData = texelFetch(uCells, cell, 0);
+    vec3 col = cellData.rgb;
+
+    float lum = cellData.a;
+    lum = pow(clamp(lum * uExposure, 0.0, 1.0), uGamma);
+    // Square for the bright end; the blank first glyph only for near-black cells,
+    // so dim (shaded) surfaces still show a character. The rest spread in between.
+    int chars = uRampLen - uHasSquare;
+    float top = uHasSquare == 1 ? uSquareAt : 1.0;
+    int level;
+    if (uHasSquare == 1 && lum >= uSquareAt) level = uRampLen - 1;
+    else if (lum < uBlankBelow || chars < 2) level = 0;
+    else level = min(1 + int((lum - uBlankBelow) / max(top - uBlankBelow, 1e-4) * float(chars - 1)), chars - 1);
+    int tile = uRamp[level];
+    int edge = int(texelFetch(uCellEdges, cell, 0).r + 0.5);
+    if (edge > 0) tile = uEdgeTiles[edge - 1];
+    float cover = texelFetch(uAtlas, ivec2(tile * uCellPx.x + local.x, local.y), 0).r;
+
+    vec3 outCol;
+    // Glyph color: saturated colors are lifted to full brightness (the glyph shape
+    // carries the shading). Near-neutral ones are too, except near-black: after
+    // exposure, birch marks are <= ~0.09 while shaded rock / bark start ~0.2, so
+    // only true black surfaces stay black.
+    float maxC = max(col.r, max(col.g, col.b)), minC = min(col.r, min(col.g, col.b));
+    float sat = (maxC - minC) / max(maxC, 1e-4);
+    vec3 full = col / max(maxC, 1e-4);
+    vec3 neutral = full * smoothstep(0.09, 0.16, maxC * uExposure);
+    vec3 hue = mix(neutral, full, smoothstep(0.3, 0.6, sat));
+    if (uMode == 2) {
+        // Background = the scene's own color, so overall brightness matches the scene.
+        // Glyph contrasts with it: lighter on dark cells, darker on bright ones.
+        vec3 bg = clamp(col * uExposure, 0.0, 1.0) * uBgDim;
+        vec3 fg = lum < 0.5 ? mix(bg, hue, uContrast) : bg * (1.0 - uContrast);
+        outCol = mix(bg, fg, cover);
+    } else {
+        // Hue only, at full brightness: the glyph shape already carries the shading.
+        vec3 fg = uColorGlyphs == 1 ? hue : uFg;
+        outCol = mix(uBg, fg, cover);
+    }
+    FragColor = vec4(outCol, 1.0);
 }
 )";
 

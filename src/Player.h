@@ -23,7 +23,7 @@ public:
 
     void resetMouse(GLFWwindow* window);
     void update(GLFWwindow* window, const Terrain& terrain, const ColliderGrid& obstacles,
-                float dt, bool keyboardEnabled);
+                float dt, bool keyboardEnabled, bool mouseLook = true);
 
     glm::vec3 eyePosition() const { return feet_ + glm::vec3(0.0f, eyeHeight, 0.0f); }
     glm::vec3 forward() const;

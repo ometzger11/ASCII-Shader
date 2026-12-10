@@ -9,6 +9,7 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 
+#include "AsciiPass.h"
 #include "Player.h"
 #include "Shader.h"
 #include "Shaders.h"
@@ -37,7 +38,8 @@ std::string cppFloat(float v) {
 std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
                          float fog, float clarity, float sunAz, float sunEl,
                          float tide, float waves, float foam, float swell, float chop,
-                         int sunStyle, float sunSize, bool shadows, float shadowRange) {
+                         int sunStyle, float sunSize, bool shadows, float shadowRange,
+                         const AsciiSettings& a) {
     std::string out;
     char line[160];
     auto f = [&](const char* name, float val) {
@@ -84,6 +86,7 @@ std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
     f("palmDensity", v.palmDensity);
     f("shellDensity", v.shellDensity);
     f("crabDensity", v.crabDensity);
+    f("deerDensity", v.deerDensity);
 
     out += "\n// ---- View (src/main.cpp) ----\n";
     f("fogDensity", fog);
@@ -100,6 +103,44 @@ std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
     f("sunSize", sunSize);
     out += std::string("    bool  shadowsOn       = ") + (shadows ? "true" : "false") + ";\n";
     f("shadowRange", shadowRange);
+
+    // Escape a string for a C++ literal.
+    auto str = [](const char* s) {
+        std::string r;
+        for (; *s; ++s) { if (*s == '\\' || *s == '"') r += '\\'; r += *s; }
+        return r;
+    };
+    auto b = [&](const char* name, bool val) {
+        std::snprintf(line, sizeof(line), "    bool  %-15s = %s;\n", name, val ? "true" : "false");
+        out += line;
+    };
+    auto v3 = [&](const char* name, const glm::vec3& c) {
+        std::snprintf(line, sizeof(line), "    glm::vec3 %s{%s, %s, %s};\n", name,
+                      cppFloat(c.x).c_str(), cppFloat(c.y).c_str(), cppFloat(c.z).c_str());
+        out += line;
+    };
+    out += "\n// ---- AsciiSettings (src/AsciiPass.h) ----\n";
+    std::snprintf(line, sizeof(line), "    int   %-15s = %d;\n", "mode", a.mode);
+    out += line;
+    f("cellSize", a.cellSize);
+    f("exposure", a.exposure);
+    f("gamma", a.gamma);
+    f("squareAt", a.squareAt);
+    f("blankBelow", a.blankBelow);
+    b("blockTop", a.blockTop);
+    f("blockSize", a.blockSize);
+    out += "    char  ramp[64]        = \"" + str(a.ramp) + "\";\n";
+    b("colorGlyphs", a.colorGlyphs);
+    f("voteTol", a.voteTol);
+    b("edges", a.edges);
+    f("edgeThreshold", a.edgeThreshold);
+    f("edgeMinFrac", a.edgeMinFrac);
+    f("edgeMaxDist", a.edgeMaxDist);
+    out += "    char  edgeChars[5]    = \"" + str(a.edgeChars) + "\";\n";
+    v3("fg", a.fg);
+    v3("bg", a.bg);
+    f("bgDim", a.bgDim);
+    f("contrast", a.contrast);
     return out;
 }
 
@@ -225,6 +266,8 @@ int main() {
         Shader vegDepthShader(shaders::kVegetationVS, shaders::kDepthFS);
         ShadowMap shadowMap;
         if (!shadowMap.create()) std::fprintf(stderr, "Shadow map framebuffer incomplete\n");
+        AsciiPass ascii;
+        AsciiSettings asciiSettings;
         GLuint skyVao = 0;                  // core profile needs a VAO bound to draw
         glGenVertexArrays(1, &skyVao);
 
@@ -258,28 +301,57 @@ int main() {
         // --- Walk mode ---
         Player player;
         bool walking = false;
-        auto enterWalk = [&]() {
-            const auto& trees = vegetation.treePositions();
+        bool walkMenu = false;   // walk mode with the cursor freed for the menu (Tab)
+        // Capture the mouse for looking around, or free it for the menu.
+        auto setMouseCaptured = [&](bool captured) {
+            glfwSetInputMode(window, GLFW_CURSOR, captured ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            if (captured) {
+                if (glfwRawMouseMotionSupported())
+                    glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+                player.resetMouse(window);
+                ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+            } else {
+                ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            }
+        };
+        // Where to drop in: near a random tree, ~12 m from a random deer (facing it),
+        // or on a random spot of dry land on an island.
+        enum class Drop { Forest, Deer, Island };
+        auto enterWalk = [&](Drop where = Drop::Forest) {
+            std::uniform_real_distribution<float> unit(0.0f, 1.0f);
             float x = 0.0f, z = 0.0f;
-            float yaw = std::uniform_real_distribution<float>(0.0f, 6.283f)(seedRng);
-            if (!trees.empty()) {
-                // Stand a few units from a random tree, facing it.
-                glm::vec3 t = trees[seedRng() % trees.size()];
-                x = t.x - std::cos(yaw) * 4.0f;
-                z = t.z - std::sin(yaw) * 4.0f;
+            float yaw = unit(seedRng) * 6.283f;
+            if (where == Drop::Island) {
+                const float half = terrain.params().size * 0.5f;
+                for (int tries = 0; tries < 4000; ++tries) {
+                    float px = (unit(seedRng) * 2.0f - 1.0f) * half;
+                    float pz = (unit(seedRng) * 2.0f - 1.0f) * half;
+                    if (terrain.isIsland(px, pz) && terrain.heightAt(px, pz) > terrain.waterHeight() + 0.3f) {
+                        x = px;
+                        z = pz;
+                        break;
+                    }
+                }
+            } else {
+                std::vector<glm::vec3> deer;
+                if (where == Drop::Deer) deer = vegetation.deerPositions();
+                const std::vector<glm::vec3>& spots = where == Drop::Deer ? deer : vegetation.treePositions();
+                const float dist = where == Drop::Deer ? 12.0f : 4.0f;
+                if (!spots.empty()) {
+                    glm::vec3 t = spots[seedRng() % spots.size()];
+                    x = t.x - std::cos(yaw) * dist;
+                    z = t.z - std::sin(yaw) * dist;
+                }
             }
             player.spawn(terrain, x, z, yaw);
-            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-            if (glfwRawMouseMotionSupported())
-                glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
-            player.resetMouse(window);
-            ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+            setMouseCaptured(true);
             walking = true;
+            walkMenu = false;
         };
         auto exitWalk = [&]() {
-            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            setMouseCaptured(false);
             walking = false;
+            walkMenu = false;
         };
 
         glEnable(GL_DEPTH_TEST);
@@ -300,6 +372,14 @@ int main() {
             if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
                 if (walking) exitWalk(); else enterWalk();
             }
+            // M cycles render mode: ASCII only -> full color -> off.
+            if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_M, false))
+                asciiSettings.mode = (asciiSettings.mode + 1) % 3;
+            // Tab (walk mode): free the cursor to use the menu, Tab again to look around.
+            if (walking && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+                walkMenu = !walkMenu;
+                setMouseCaptured(!walkMenu);
+            }
             if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                 if (walking) exitWalk();
                 else glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -307,7 +387,7 @@ int main() {
 
             // --- Camera input ---
             if (walking) {
-                player.update(window, terrain, vegetation.colliders(), dt, !io.WantTextInput);
+                player.update(window, terrain, vegetation.colliders(), dt, !io.WantTextInput, !walkMenu);
             } else if (!io.WantCaptureMouse) {
                 if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                     cam.yaw   += io.MouseDelta.x * 0.005f;
@@ -352,8 +432,47 @@ int main() {
             if (walking) {
                 ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Walking  (F / Esc to leave)");
                 ImGui::TextDisabled("WASD move  Mouse look  Space jump  Shift sprint");
-            } else if (ImGui::Button("Drop in forest (F)")) {
-                enterWalk();
+                ImGui::TextDisabled(walkMenu ? "Tab: back to mouse look" : "Tab: use this menu");
+            } else {
+                if (ImGui::Button("Drop in forest (F)")) enterWalk();
+                ImGui::SameLine();
+                if (ImGui::Button("Drop near deer")) enterWalk(Drop::Deer);
+                ImGui::SameLine();
+                ImGui::BeginDisabled(terrain.islandCount() == 0);
+                if (ImGui::Button("Drop on island")) enterWalk(Drop::Island);
+                ImGui::EndDisabled();
+            }
+            ImGui::Separator();
+
+            if (ImGui::CollapsingHeader("ASCII", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Combo("Mode (M)", &asciiSettings.mode, "Off\0ASCII only\0Full color\0");
+                ui::SliderFloat("Cell size", &asciiSettings.cellSize, 4.0f, 32.0f, "%.0f pt");
+                ui::SliderFloat("Exposure", &asciiSettings.exposure, 0.2f, 4.0f);
+                ui::SliderFloat("Gamma", &asciiSettings.gamma, 0.3f, 3.0f);
+                ImGui::InputText("Ramp (first = blank)", asciiSettings.ramp, sizeof(asciiSettings.ramp));
+                if (asciiSettings.mode != 2) ImGui::Checkbox("Square for brightest", &asciiSettings.blockTop);
+                if (asciiSettings.blockTop && asciiSettings.mode != 2) {
+                    ui::SliderFloat("Square size", &asciiSettings.blockSize, 0.3f, 1.0f);
+                    ui::SliderFloat("Square above", &asciiSettings.squareAt, 0.3f, 1.0f);
+                }
+                ui::SliderFloat("Blank below", &asciiSettings.blankBelow, 0.0f, 0.2f, "%.3f");
+                if (asciiSettings.mode == 2) {
+                    ui::SliderFloat("Background", &asciiSettings.bgDim, 0.0f, 1.0f);
+                    ui::SliderFloat("Glyph contrast", &asciiSettings.contrast, 0.0f, 1.0f);
+                } else {
+                    ImGui::Checkbox("Colored glyphs", &asciiSettings.colorGlyphs);
+                    if (!asciiSettings.colorGlyphs) ImGui::ColorEdit3("Glyph color", &asciiSettings.fg.x);
+                    ImGui::ColorEdit3("Background", &asciiSettings.bg.x);
+                }
+                ui::SliderFloat("Color vote tolerance", &asciiSettings.voteTol, 0.01f, 0.5f);
+                ImGui::Checkbox("Edge glyphs", &asciiSettings.edges);
+                if (asciiSettings.edges) {
+                    ui::SliderFloat("Edge threshold", &asciiSettings.edgeThreshold, 0.005f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+                    ui::SliderFloat("Edge coverage", &asciiSettings.edgeMinFrac, 0.01f, 0.5f);
+                    ui::SliderFloat("Edge max distance", &asciiSettings.edgeMaxDist, 5.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+                    ImGui::InputText("Edge chars | \\ _ /", asciiSettings.edgeChars, sizeof(asciiSettings.edgeChars));
+                }
+                if (asciiSettings.mode != 0) ImGui::Text("Grid: %d x %d cells", ascii.cols(), ascii.rows());
             }
             ImGui::Separator();
 
@@ -393,7 +512,10 @@ int main() {
                 terrainChanged |= ui::SliderFloat("Max island area", &params.islandMaxArea, 200.0f, 50000.0f, "%.0f m2", ImGuiSliderFlags_Logarithmic);
                 vegChanged |= ui::SliderFloat("Palms", &vparams.palmDensity, 0.0f, 3.0f);
                 vegChanged |= ui::SliderFloat("Shells", &vparams.shellDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Crabs", &vparams.crabDensity, 0.0f, 3.0f);
+            }
+            if (ImGui::CollapsingHeader("Wildlife", ImGuiTreeNodeFlags_DefaultOpen)) {
+                vegChanged |= ui::SliderFloat("Deer herds", &vparams.deerDensity, 0.0f, 3.0f);
+                vegChanged |= ui::SliderFloat("Crabs (islands)", &vparams.crabDensity, 0.0f, 3.0f);
             }
             if (ImGui::CollapsingHeader("Mesh")) {
                 terrainChanged |= ui::SliderInt("Resolution", &params.resolution, 16, 1024);
@@ -430,7 +552,8 @@ int main() {
                 ImGui::SetClipboardText(paramsAsCode(params, vparams, fogDensity, waterClarity,
                                                      sunAzimuth, sunElevation, tideAmount,
                                                      waveAmount, foamAmount, swellAmount, chopAmount,
-                                                     sunStyle, sunSize, shadowsOn, shadowRange).c_str());
+                                                     sunStyle, sunSize, shadowsOn, shadowRange,
+                                                     asciiSettings).c_str());
                 copiedUntil = glfwGetTime() + 2.0;
             }
             if (glfwGetTime() < copiedUntil) {
@@ -457,6 +580,7 @@ int main() {
             glViewport(0, 0, fbw, fbh);
             glClearColor(sky.r, sky.g, sky.b, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            const bool asciiOn = asciiSettings.mode != 0;
 
             if (fbw > 0 && fbh > 0) {
                 const TerrainParams& tp = terrain.params();
@@ -492,6 +616,11 @@ int main() {
                     glDisable(GL_POLYGON_OFFSET_FILL);
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glViewport(0, 0, fbw, fbh);
+                }
+                // ASCII modes draw the scene offscreen first, then turn it into glyphs.
+                if (asciiOn) {
+                    ascii.beginScene(fbw, fbh);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 }
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, shadowMap.tex);
@@ -554,6 +683,13 @@ int main() {
                 glDisable(GL_BLEND);
 
                 glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+                if (asciiOn) {
+                    int winW, winH;
+                    glfwGetWindowSize(window, &winW, &winH);
+                    float pxPerPoint = winW > 0 ? static_cast<float>(fbw) / winW : 1.0f;
+                    ascii.draw(asciiSettings, fbw, fbh, pxPerPoint, nearZ, 3000.0f);
+                }
             }
 
             ImGui::Render();

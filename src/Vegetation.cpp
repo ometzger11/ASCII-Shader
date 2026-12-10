@@ -19,6 +19,7 @@ constexpr float kPlain = Vegetation::kModePlain;
 constexpr float kTint  = Vegetation::kModeTint;
 constexpr float kLeaf  = Vegetation::kModeLeaf;
 constexpr float kBirch = Vegetation::kModeBirch;
+constexpr float kSpots = Vegetation::kModeSpots;
 
 // Top of the sand band, as a fraction of heightScale above the water (keep in sync
 // with the terrain shader). Islands get a much wider beach.
@@ -32,7 +33,15 @@ constexpr float kCrabHalfWid = 0.25f;
 // Number of procedural mesh variants per kind.
 constexpr int kVariants[Vegetation::KindCount] = {
     /*Pine*/ 6, /*Broadleaf*/ 6, /*Bush*/ 4, /*Flower*/ 1, /*Grass*/ 1, /*Rock*/ 5,
-    /*Palm*/ 4, /*Shell*/ 2, /*Crab*/ 1};
+    /*Palm*/ 4, /*Shell*/ 2, /*Crab*/ 1, /*Deer*/ 7};
+
+// Deer parts (mesh variants of the Deer kind), posed every frame by the herd code.
+enum DeerPart { kDeerBody, kDeerFawnBody, kDeerFrontLeg, kDeerHindLeg, kDeerNeck,
+                kDeerHeadDoe, kDeerHeadBuck, kDeerPartCount };
+// Attachment points in body space (meters at scale 1; deer faces local +x).
+constexpr float kDeerHipX = 0.34f, kDeerHipY = 0.83f, kDeerHipZ = 0.10f;   // legs: +-x, +-z
+const glm::vec3 kDeerNeckBase(0.44f, 0.95f, 0.0f);
+const glm::vec3 kDeerNeckTop(0.20f, 0.55f, 0.0f);   // head joint, relative to the neck base
 
 // ---------------------------------------------------------------- helpers
 
@@ -235,9 +244,10 @@ Verts makePine(Rng& r) {
     return v;
 }
 
-Verts makeBroadleaf(Rng& r) {
+// `birch` is decided by the caller (a fixed share of the variants) so every seed has some.
+Verts makeBroadleaf(Rng& r, bool birch) {
     Verts v;
-    const bool birch = r.next() < 0.25f;
+    r.next();   // keeps the other variants' shapes as they were
     const glm::vec3 bark = birch ? kBirchBark : kBark;
     const float barkMode = birch ? kBirch : kPlain;
     const glm::vec3 leaves = birch ? glm::vec3(0.32f, 0.50f, 0.18f) : glm::vec3(0.22f, 0.42f, 0.16f);
@@ -507,10 +517,107 @@ Verts makeCrab() {
     return v;
 }
 
+// Deer (meters; adult ~0.9 m at the shoulder). Faces local +x. Each part has its
+// joint at the origin: body = ground below its center, legs = hip, neck = base,
+// head = top of the neck. Posing happens in uploadDeer(). Smooth (unjittered)
+// low-poly shapes; colors follow a white-tailed deer: tan coat, pale belly,
+// white throat and rump patches, dark nose and hooves.
+const glm::vec3 kDeerCoat(0.58f, 0.40f, 0.24f), kDeerBelly(0.86f, 0.80f, 0.70f),
+                kDeerWhite(0.93f, 0.91f, 0.86f), kDeerDark(0.12f, 0.09f, 0.07f),
+                kAntler(0.84f, 0.76f, 0.60f);
+
+// Append `src` rotated about the x axis by `angle`, then moved by `offset`.
+void appendRotX(Verts& v, const Verts& src, float angle, glm::vec3 offset) {
+    float c = std::cos(angle), s = std::sin(angle);
+    auto rx = [&](glm::vec3 p) { return glm::vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z); };
+    for (Vertex x : src) {
+        x.pos = rx(x.pos) + offset;
+        x.normal = rx(x.normal);
+        v.push_back(x);
+    }
+}
+
+Verts makeDeerBody(bool fawn) {
+    Verts v;
+    // Barrel (centered at y = 0.95 for the fawn-spot shader; see fawnSpots()).
+    blob(v, {0.0f, 0.95f, 0.0f}, {0.48f, 0.20f, 0.16f}, 0.0f, kDeerCoat, fawn ? kSpots : kPlain);
+    blob(v, {0.34f, 0.97f, 0.0f}, {0.20f, 0.22f, 0.15f}, 0.0f, kDeerCoat);   // chest / withers
+    blob(v, kDeerNeckBase, {0.14f, 0.14f, 0.12f}, 0.0f, kDeerCoat);          // collar at the neck joint
+    blob(v, {-0.34f, 0.98f, 0.0f}, {0.20f, 0.22f, 0.15f}, 0.0f, kDeerCoat);  // haunches
+    blob(v, {0.02f, 0.80f, 0.0f}, {0.34f, 0.08f, 0.12f}, 0.0f, kDeerBelly);  // pale belly
+    blob(v, {-0.50f, 0.99f, 0.0f}, {0.05f, 0.13f, 0.11f}, 0.0f, kDeerWhite); // rump patch
+    blob(v, {-0.55f, 1.09f, 0.0f}, {0.05f, 0.09f, 0.045f}, 0.0f, kDeerCoat); // tail
+    blob(v, {-0.57f, 1.06f, 0.0f}, {0.035f, 0.07f, 0.04f}, 0.0f, kDeerWhite);
+    return v;
+}
+
+// Front leg: nearly straight with a slight forward knee. Hind leg: big thigh, stifle
+// forward, then the hock angles back - the classic deer silhouette.
+Verts makeDeerLeg(bool hind) {
+    Verts v;
+    if (hind) {
+        tube(v, {{0.0f, 0.06f, 0.0f}, {0.06f, -0.30f, 0.0f}, {-0.08f, -0.52f, 0.0f}, {-0.03f, -0.77f, 0.0f}},
+             {0.095f, 0.045f, 0.028f, 0.022f}, 6, kDeerCoat);
+        limb(v, {-0.03f, -0.76f, 0.0f}, {-0.01f, -0.83f, 0.0f}, 0.027f, 0.024f, 5, kDeerDark);
+    } else {
+        tube(v, {{0.0f, 0.06f, 0.0f}, {0.02f, -0.36f, 0.0f}, {0.0f, -0.62f, 0.0f}, {0.01f, -0.77f, 0.0f}},
+             {0.07f, 0.035f, 0.024f, 0.022f}, 6, kDeerCoat);
+        limb(v, {0.01f, -0.76f, 0.0f}, {0.03f, -0.83f, 0.0f}, 0.027f, 0.024f, 5, kDeerDark);
+    }
+    return v;
+}
+
+Verts makeDeerNeck() {
+    Verts v;
+    // Rounded joint at the pivot: looks the same at any neck angle, so lowering the
+    // head never exposes the tube's end against the chest.
+    blob(v, glm::vec3(0.0f), {0.125f, 0.125f, 0.115f}, 0.0f, kDeerCoat);
+    tube(v, {{0.0f, 0.0f, 0.0f}, {0.08f, 0.24f, 0.0f}, kDeerNeckTop},
+         {0.115f, 0.085f, 0.062f}, 7, kDeerCoat);
+    blob(v, {0.19f, 0.40f, 0.0f}, {0.035f, 0.06f, 0.045f}, 0.0f, kDeerWhite);   // throat patch
+    return v;
+}
+
+Verts makeDeerHead(bool antlers) {
+    Verts v;
+    blob(v, {0.06f, 0.03f, 0.0f}, {0.11f, 0.08f, 0.07f}, 0.0f, kDeerCoat);           // skull
+    tube(v, {{0.10f, 0.01f, 0.0f}, {0.22f, -0.03f, 0.0f}, {0.30f, -0.06f, 0.0f}},
+         {0.06f, 0.045f, 0.032f}, 6, kDeerCoat);                                       // muzzle
+    blob(v, {0.31f, -0.06f, 0.0f}, glm::vec3(0.03f), 0.0f, kDeerDark);               // nose
+    blob(v, {0.25f, -0.08f, 0.0f}, {0.05f, 0.02f, 0.035f}, 0.0f, kDeerWhite);        // chin
+    Verts ear;
+    blob(ear, glm::vec3(0.0f, 0.08f, 0.0f), {0.04f, 0.085f, 0.016f}, 0.0f, kDeerCoat);
+    for (int s = -1; s <= 1; s += 2) {
+        float z = static_cast<float>(s);
+        blob(v, {0.10f, 0.06f, 0.06f * z}, glm::vec3(0.02f), 0.0f, kDeerDark);        // eye
+        appendRotX(v, ear, 0.75f * z, {-0.02f, 0.08f, 0.05f * z});                   // big ears, out
+        if (!antlers) continue;
+        // Main beam sweeping up, out and forward, with three tines (oversized to read in ASCII).
+        tube(v, {{0.0f, 0.09f, 0.04f * z}, {-0.05f, 0.30f, 0.16f * z},
+                 {0.03f, 0.50f, 0.24f * z}, {0.22f, 0.60f, 0.18f * z}},
+             {0.024f, 0.02f, 0.015f, 0.007f}, 5, kAntler);
+        limb(v, {-0.03f, 0.22f, 0.12f * z}, {0.08f, 0.32f, 0.13f * z}, 0.013f, 0.005f, 4, kAntler);
+        limb(v, {0.0f, 0.45f, 0.23f * z}, {0.04f, 0.67f, 0.22f * z}, 0.013f, 0.005f, 4, kAntler);
+        limb(v, {0.13f, 0.56f, 0.22f * z}, {0.17f, 0.74f, 0.19f * z}, 0.011f, 0.004f, 4, kAntler);
+    }
+    return v;
+}
+
 Verts makeVariant(int kind, int variant, Rng& r) {
+    if (kind == Vegetation::Deer) {
+        switch (variant) {
+            case kDeerBody:     return makeDeerBody(false);
+            case kDeerFawnBody: return makeDeerBody(true);
+            case kDeerFrontLeg: return makeDeerLeg(false);
+            case kDeerHindLeg:  return makeDeerLeg(true);
+            case kDeerNeck:     return makeDeerNeck();
+            case kDeerHeadDoe:  return makeDeerHead(false);
+            default:            return makeDeerHead(true);
+        }
+    }
     switch (kind) {
         case Vegetation::Pine:      return makePine(r);
-        case Vegetation::Broadleaf: return makeBroadleaf(r);
+        case Vegetation::Broadleaf: return makeBroadleaf(r, variant < 2);   // 2 of 6 are birch
         case Vegetation::Bush:      return makeBush(r);
         case Vegetation::Flower:    return makeFlower(r);
         case Vegetation::Grass:     return makeGrass(r);
@@ -526,11 +633,12 @@ Verts makeVariant(int kind, int variant, Rng& r) {
 // ---------------------------------------------------------------- class
 
 const char* Vegetation::kindName(Kind k) {
-    static const char* names[KindCount] = {"Pines", "Broadleaf", "Bushes", "Flowers", "Grass", "Rocks", "Palms", "Shells", "Crabs"};
+    static const char* names[KindCount] = {"Pines", "Broadleaf", "Bushes", "Flowers", "Grass", "Rocks", "Palms", "Shells", "Crabs", "Deer"};
     return names[k];
 }
 
 size_t Vegetation::instanceCount(Kind k) const {
+    if (k == Deer) return deer_.size();   // deer are drawn as several parts each
     size_t n = 0;
     for (const Mesh& m : meshes_[k]) n += m.instanceCount;
     return n;
@@ -552,9 +660,9 @@ void Vegetation::destroyMeshes() {
 
 void Vegetation::buildMeshes(uint32_t seed) {
     destroyMeshes();
-    const float sway[KindCount] = {0.015f, 0.02f, 0.02f, 0.06f, 0.08f, 0.0f, 0.03f, 0.0f, 0.0f};
-    //                         Pine  Broad  Bush   Flower Grass Rock   Palm  Shell Crab
-    const float ao[KindCount] = {0.9f, 0.85f, 0.45f, 0.0f,  0.4f, 0.35f, 0.5f, 0.0f, 0.0f};
+    const float sway[KindCount] = {0.015f, 0.02f, 0.02f, 0.06f, 0.08f, 0.0f, 0.03f, 0.0f, 0.0f, 0.0f};
+    //                         Pine  Broad  Bush   Flower Grass Rock   Palm  Shell Crab  Deer
+    const float ao[KindCount] = {0.9f, 0.85f, 0.45f, 0.0f,  0.4f, 0.35f, 0.5f, 0.0f, 0.0f, 0.0f};
 
     for (int k = 0; k < KindCount; ++k) {
         for (int var = 0; var < kVariants[k]; ++var) {
@@ -607,6 +715,8 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
     const uint32_t seed = terrain.params().seed;
     if (!built_ || seed != meshSeed_) buildMeshes(seed);
     crabs_.clear();
+    herds_.clear();
+    deer_.clear();
 
     std::array<std::vector<Instance>, KindCount> inst;
 
@@ -851,6 +961,59 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
             crabs_.push_back(c);
         }
         crabRng_ = seed * 747796405u + 2891336453u;
+
+        // ---- Deer herds on mainland grassland ----
+        {
+            Rng rng(seed * 2246822519u + 77u);
+            const float cell = 40.0f;
+            int count = static_cast<int>(tp.size / cell);
+            for (int gz = 0; gz < count; ++gz)
+                for (int gx = 0; gx < count; ++gx) {
+                    glm::vec2 c(-half + (gx + rng.next()) * cell, -half + (gz + rng.next()) * cell);
+                    float roll = rng.next();
+                    if (roll >= 0.4f * p.deerDensity || !deerCanStand(terrain, c)) continue;
+                    if (forestMask(c.x, c.y) > 0.8f) continue;           // not deep in the woods
+                    Herd h{c, c, rng.range(5.0f, 20.0f), 0.0f};
+                    int herdIdx = static_cast<int>(herds_.size());
+                    herds_.push_back(h);
+                    int size = 2 + rng.below(4);                        // 2..5
+                    bool buck = rng.next() < 0.6f;
+                    int fawns = std::min(rng.below(3), size - 1);
+                    for (int i = 0; i < size; ++i) {
+                        DeerAgent d{};
+                        d.type = (i == 0 && buck) ? DeerType::Buck
+                               : (i >= size - fawns ? DeerType::Fawn : DeerType::Doe);
+                        // Herd spot: random, but at least ~2 m from the others already placed.
+                        for (int tries = 0; tries < 12; ++tries) {
+                            float a = rng.range(0.0f, 2.0f * kPi), rad = rng.range(1.0f, 5.5f);
+                            d.offset = glm::vec2(std::cos(a), std::sin(a)) * rad;
+                            bool ok = true;
+                            for (size_t o = deer_.size() - static_cast<size_t>(i); o < deer_.size(); ++o)
+                                if (glm::length(deer_[o].offset - d.offset) < 2.0f) ok = false;
+                            if (ok) break;
+                        }
+                        d.pos = c + d.offset;
+                        if (!deerCanStand(terrain, d.pos)) d.pos = c;
+                        d.herd = herdIdx;
+                        d.yaw = d.targetYaw = rng.range(0.0f, 2.0f * kPi);
+                        d.state = rng.next() < 0.6f ? DeerState::Graze : DeerState::Stand;
+                        d.timer = rng.range(1.0f, 10.0f);
+                        d.liftTimer = rng.range(2.0f, 6.0f);
+                        // ~15% oversized so they read at ASCII resolution.
+                        d.scale = d.type == DeerType::Buck ? rng.range(1.2f, 1.3f)
+                                : d.type == DeerType::Fawn ? rng.range(0.6f, 0.7f)
+                                                           : rng.range(1.05f, 1.15f);
+                        d.variation = rng.range(0.85f, 1.1f);
+                        d.phase = rng.range(0.0f, 2.0f * kPi);
+                        d.neck = d.state == DeerState::Graze ? -2.0f : 0.1f;
+                        d.noticeTimer = -1.0f;
+                        d.calmTimer = 0.0f;
+                        d.head = d.state == DeerState::Graze ? 0.6f : 0.0f;
+                        deer_.push_back(d);
+                    }
+                }
+            deerRng_ = seed * 1103515245u + 12345u;
+        }
     }
 
     treePositions_.clear();
@@ -872,7 +1035,7 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
 
     // Bucket instances by mesh variant and upload (crabs are uploaded every frame).
     for (int k = 0; k < KindCount; ++k) {
-        if (k == Crab) continue;
+        if (k == Crab || k == Deer) continue;
         auto& list = meshes_[k];
         std::vector<std::vector<Instance>> buckets(list.size());
         for (const Instance& in : inst[k]) buckets[in.variant % list.size()].push_back(in);
@@ -886,6 +1049,7 @@ void Vegetation::generate(const Terrain& terrain, const VegetationParams& p) {
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     uploadCrabs(terrain);
+    uploadDeer(terrain);
 }
 
 // Sand between the waterline and the grass line (matches the terrain shader's sand
@@ -901,12 +1065,6 @@ bool Vegetation::onBeach(const Terrain& terrain, float x, float z) const {
 
 void Vegetation::update(float dt, const Terrain& terrain, const glm::vec3& player) {
     time_ += dt;
-    if (crabs_.empty()) return;
-
-    auto rnd = [this]() {
-        crabRng_ = crabRng_ * 1664525u + 1013904223u;
-        return static_cast<float>(crabRng_ >> 8) * (1.0f / 16777216.0f);
-    };
 
     // Player ground velocity (ignore teleports such as entering walk mode).
     const glm::vec2 pp(player.x, player.z);
@@ -917,6 +1075,14 @@ void Vegetation::update(float dt, const Terrain& terrain, const glm::vec3& playe
     }
     lastPlayer_ = pp;
     hasLastPlayer_ = true;
+
+    updateDeer(dt, terrain, pp, playerVel);
+    if (crabs_.empty()) return;
+
+    auto rnd = [this]() {
+        crabRng_ = crabRng_ * 1664525u + 1013904223u;
+        return static_cast<float>(crabRng_ >> 8) * (1.0f / 16777216.0f);
+    };
 
     // Tunables
     const float kWatchDist   = 7.0f;   // notice the player and turn to face them
@@ -929,7 +1095,9 @@ void Vegetation::update(float dt, const Terrain& terrain, const glm::vec3& playe
         while (a < -kPi) a += 2.0f * kPi;
         return a;
     };
-    auto canStand = [&](glm::vec2 q) { return onBeach(terrain, q.x, q.y) && terrain.isIsland(q.x, q.y); };
+    auto canStand = [&](glm::vec2 q) {
+        return onBeach(terrain, q.x, q.y) && terrain.isIsland(q.x, q.y) && !hitsObstacle(q, 0.15f);
+    };
 
     for (CrabAgent& c : crabs_) {
         glm::vec2 toCrab = c.pos - pp;
@@ -1081,9 +1249,322 @@ void Vegetation::uploadCrabs(const Terrain& terrain) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
+// ---------------------------------------------------------------- deer
+
+bool Vegetation::hitsObstacle(glm::vec2 q, float r) const {
+    bool hit = false;
+    colliders_.query(q.x, q.y, r, [&](const Collider& c) {
+        float dx = q.x - c.x, dz = q.y - c.z, rr = r + c.radius;
+        if (dx * dx + dz * dz < rr * rr) hit = true;
+    });
+    return hit;
+}
+
+std::vector<glm::vec3> Vegetation::deerPositions() const {
+    std::vector<glm::vec3> out;
+    out.reserve(deer_.size());
+    for (const DeerAgent& d : deer_) out.push_back({d.pos.x, 0.0f, d.pos.y});
+    return out;
+}
+
+// Dry, gentle mainland ground (no islands, beaches or steep slopes).
+bool Vegetation::deerCanStand(const Terrain& terrain, glm::vec2 q) const {
+    const TerrainParams& tp = terrain.params();
+    float lim = tp.size * 0.5f - 3.0f;
+    if (std::abs(q.x) > lim || std::abs(q.y) > lim) return false;
+    float h = terrain.heightAt(q.x, q.y) / tp.heightScale;
+    if (h < tp.waterLevel + kSandTop || terrain.isIsland(q.x, q.y)) return false;
+    return terrain.normalAt(q.x, q.y).y > 0.82f;
+}
+
+void Vegetation::updateDeer(float dt, const Terrain& terrain, glm::vec2 pp, glm::vec2 playerVel) {
+    if (deer_.empty()) return;
+    auto rnd = [this]() {
+        deerRng_ = deerRng_ * 1664525u + 1013904223u;
+        return static_cast<float>(deerRng_ >> 8) * (1.0f / 16777216.0f);
+    };
+    auto range = [&](float a, float b) { return a + (b - a) * rnd(); };
+    auto wrapPi = [](float a) {
+        while (a >  kPi) a -= 2.0f * kPi;
+        while (a < -kPi) a += 2.0f * kPi;
+        return a;
+    };
+    // Shader yaw convention: local +x faces (cos, -sin).
+    auto yawOf = [](glm::vec2 d) { return std::atan2(-d.y, d.x); };
+    auto fwdOf = [](float yaw) { return glm::vec2(std::cos(yaw), -std::sin(yaw)); };
+
+    // This is a shader demo: deer should be easy to look at. They react late, only
+    // glance at the player (mostly side-on), get used to them, and only bolt when
+    // walked right into or sprinted at - and then not far.
+    const float kNoticeDist  = 14.0f; // may stop and look up at the player
+    const float kStartleDist = 2.5f;  // walked right into: bolt
+    const float kRushDist    = 8.0f;  // sprinting toward them inside this -> bolt
+    const float kRushSpeed   = 7.0f;  // m/s of approach that counts as rushing (sprint is ~11)
+    const float kSafeDist    = 15.0f; // stop fleeing once this far away
+
+    // Herds: drift toward a wander target; pick a new one now and then.
+    for (Herd& h : herds_) {
+        h.timer -= dt;
+        h.rush = std::max(0.0f, h.rush - dt);
+        if (h.timer <= 0.0f && h.rush <= 0.0f) {
+            float a = range(0.0f, 2.0f * kPi), r = range(8.0f, 25.0f);
+            glm::vec2 t = h.center + glm::vec2(std::cos(a), std::sin(a)) * r;
+            if (deerCanStand(terrain, t)) h.target = t;
+            h.timer = range(15.0f, 35.0f);
+        }
+        glm::vec2 d = h.target - h.center;
+        float len = glm::length(d);
+        float spd = h.rush > 0.0f ? 7.0f : 0.5f;
+        if (len > 0.01f) h.center += d / len * std::min(len, spd * dt);
+    }
+
+    for (DeerAgent& d : deer_) {
+        Herd& h = herds_[d.herd];
+        float playerDist = glm::length(d.pos - pp);
+
+        // Spooked (walked right up to, or sprinted at): the whole herd runs away.
+        // Otherwise a nearby player is only watched, so deer can be looked at.
+        glm::vec2 toDeer = playerDist > 1e-3f ? (d.pos - pp) / playerDist : glm::vec2(1.0f, 0.0f);
+        float approach = glm::dot(playerVel, toDeer);
+        bool spooked = playerDist < kStartleDist || (playerDist < kRushDist && approach > kRushSpeed);
+        if (spooked && d.state != DeerState::Flee) {
+            glm::vec2 away = glm::normalize(d.pos - pp + glm::vec2(1e-3f));
+            glm::vec2 t = h.center + away * 15.0f;
+            if (deerCanStand(terrain, t)) h.target = t;
+            h.rush = 2.0f;
+            for (DeerAgent& o : deer_)   // most of the herd follows, a few stay put
+                if (o.herd == d.herd && (&o == &d || rnd() < 0.7f)) {
+                    o.state = DeerState::Flee;
+                    o.timer = range(1.5f, 3.0f);
+                }
+        }
+
+        // Noticing: a random delay, then a short look (head up, turned roughly
+        // side-on toward the player, never tracking them), then back to grazing.
+        d.calmTimer -= dt;
+        bool idle = d.state == DeerState::Graze || d.state == DeerState::Stand;
+        if (playerDist < kNoticeDist && idle && d.calmTimer <= 0.0f) {
+            if (d.noticeTimer < 0.0f) d.noticeTimer = range(1.5f, 4.0f);
+            d.noticeTimer -= dt;
+            if (d.noticeTimer <= 0.0f) {
+                d.state = DeerState::Watch;
+                d.timer = range(2.5f, 5.0f);
+                float side = rnd() < 0.5f ? -1.0f : 1.0f;
+                d.targetYaw = yawOf(pp - d.pos) + side * range(0.8f, 1.5f);
+                d.noticeTimer = -1.0f;
+            }
+        } else if (playerDist > kNoticeDist + 4.0f) {
+            d.noticeTimer = -1.0f;
+        }
+
+        glm::vec2 home = h.center + d.offset;
+        glm::vec2 toHome = home - d.pos;
+        float homeDist = glm::length(toHome);
+
+        float wantSpeed = 0.0f;
+        switch (d.state) {
+        case DeerState::Flee:
+            d.timer -= dt;
+            d.targetYaw = playerDist < kSafeDist ? yawOf(d.pos - pp) : yawOf(toHome);
+            wantSpeed = 7.0f;
+            if (d.timer <= 0.0f && playerDist > kSafeDist) { d.state = DeerState::Stand; d.timer = range(2.0f, 4.0f); }
+            break;
+        case DeerState::Watch:
+            d.timer -= dt;
+            if (d.timer <= 0.0f) {
+                d.state = rnd() < 0.7f ? DeerState::Graze : DeerState::Stand;
+                d.timer = range(4.0f, 10.0f);
+                d.calmTimer = range(10.0f, 25.0f);                 // used to the player for a while
+            }
+            break;
+        case DeerState::Walk:
+            d.targetYaw = yawOf(toHome);
+            wantSpeed = homeDist > 6.0f ? 2.2f : 1.1f;
+            if (homeDist < 0.8f) { d.state = DeerState::Graze; d.timer = range(6.0f, 14.0f); }
+            break;
+        case DeerState::Graze:
+        case DeerState::Stand:
+            d.timer -= dt;
+            if (homeDist > 3.5f) { d.state = DeerState::Walk; break; }
+            if (d.timer <= 0.0f) {
+                bool graze = d.state == DeerState::Stand;
+                d.state = graze ? DeerState::Graze : DeerState::Stand;
+                d.timer = graze ? range(6.0f, 14.0f) : range(2.0f, 5.0f);
+                d.targetYaw = d.yaw + range(-1.5f, 1.5f);          // wander to a new heading
+            }
+            if (d.state == DeerState::Graze) {
+                // Head comes up for a quick look every few seconds.
+                d.liftTimer -= dt;
+                if (d.liftTimer < -1.2f) d.liftTimer = range(3.0f, 8.0f);
+            }
+            break;
+        }
+
+        // Turn toward the target heading, then move forward (slower while turning).
+        float turnRate = d.state == DeerState::Flee ? 5.0f : 2.0f;
+        float diff = wrapPi(d.targetYaw - d.yaw);
+        d.yaw += std::clamp(diff, -turnRate * dt, turnRate * dt);
+        float align = std::max(0.0f, std::cos(diff));
+        d.speed += (wantSpeed * align - d.speed) * std::min(1.0f, dt * 3.0f);
+        if (d.speed > 0.01f) {
+            glm::vec2 next = d.pos + fwdOf(d.yaw) * d.speed * dt;
+            glm::vec2 chest = next + fwdOf(d.yaw) * 0.42f * d.scale;
+            if (deerCanStand(terrain, next) && !hitsObstacle(next, 0.25f * d.scale)
+                && !hitsObstacle(chest, 0.22f * d.scale)) {
+                d.pos = next;
+            } else {
+                d.speed = 0.0f;
+                d.targetYaw = d.yaw + kPi * 0.6f;                  // blocked: turn away
+                if (d.state != DeerState::Flee) {
+                    h.target = h.center;                           // herd stops here
+                    d.offset = d.pos - h.center;                   // and this spot becomes home
+                    d.state = DeerState::Stand;
+                    d.timer = range(1.0f, 3.0f);
+                }
+            }
+        }
+        // Legs cycle with distance covered (a stride is ~1.3 m at scale 1).
+        d.gait += d.speed * dt * (2.0f * kPi / (1.3f * d.scale));
+
+        // Neck / head pose for the state.
+        float neckT = 0.1f, headT = 0.0f;
+        if (d.state == DeerState::Graze && d.liftTimer > 0.0f) {
+            neckT = -2.0f;
+            headT = 0.6f + 0.08f * std::sin(time_ * 7.0f + d.phase);   // chewing nibble
+        } else if (d.state == DeerState::Walk) {
+            neckT = -0.3f;
+        } else if (d.state == DeerState::Flee) {
+            neckT = -0.1f;
+        } else if (d.state == DeerState::Watch) {
+            neckT = 0.3f;                                          // alert: head high
+        }
+        float k = std::min(1.0f, dt * 2.5f);
+        d.neck += (neckT - d.neck) * k;
+        d.head += (headT - d.head) * k;
+
+        GroundFit g = fitGround(terrain, d.pos.x, d.pos.y, d.yaw, kDeerHipX * d.scale, kDeerHipZ * d.scale);
+        d.bodyPitch += (g.pitch - d.bodyPitch) * std::min(1.0f, dt * 6.0f);
+    }
+
+    // Keep deer from overlapping. Each deer's footprint is four circles along its
+    // spine: rump, middle, chest, and head (further forward while grazing). The
+    // deepest-overlapping circle pair of two deer pushes them apart, half each.
+    auto footprint = [&](const DeerAgent& d, glm::vec2* c, float* r) {
+        glm::vec2 f = fwdOf(d.yaw);
+        float s = d.scale;
+        c[0] = d.pos - f * 0.42f * s; r[0] = 0.24f * s;
+        c[1] = d.pos;                 r[1] = 0.26f * s;
+        c[2] = d.pos + f * 0.42f * s; r[2] = 0.24f * s;
+        c[3] = d.pos + f * (d.neck < -1.0f ? 0.95f : 0.65f) * s; r[3] = 0.16f * s;
+    };
+    for (int iter = 0; iter < 2; ++iter) {
+        for (size_t i = 0; i < deer_.size(); ++i) {
+            for (size_t j = i + 1; j < deer_.size(); ++j) {
+                DeerAgent& a = deer_[i];
+                DeerAgent& b = deer_[j];
+                glm::vec2 dc = a.pos - b.pos;
+                float reach = 1.3f * (a.scale + b.scale);
+                if (dc.x * dc.x + dc.y * dc.y > reach * reach) continue;
+                glm::vec2 ca[4], cb[4];
+                float ra[4], rb[4];
+                footprint(a, ca, ra);
+                footprint(b, cb, rb);
+                float best = 0.0f;
+                glm::vec2 n(0.0f);
+                for (int p = 0; p < 4; ++p)
+                    for (int q = 0; q < 4; ++q) {
+                        glm::vec2 d = ca[p] - cb[q];
+                        float len = glm::length(d);
+                        float pen = ra[p] + rb[q] - len;
+                        if (pen > best) {
+                            best = pen;
+                            n = len > 1e-4f ? d / len
+                              : (glm::length(dc) > 1e-4f ? glm::normalize(dc) : glm::vec2(1.0f, 0.0f));
+                        }
+                    }
+                if (best <= 0.0f) continue;
+                glm::vec2 push = n * (best * 0.5f);
+                if (deerCanStand(terrain, a.pos + push) && !hitsObstacle(a.pos + push, 0.25f * a.scale)) a.pos += push;
+                if (deerCanStand(terrain, b.pos - push) && !hitsObstacle(b.pos - push, 0.25f * b.scale)) b.pos -= push;
+            }
+        }
+    }
+
+    // Push deer out of trunks and rocks (spawned inside one, or turned into one):
+    // each body circle (rump, middle, chest) is moved out along the contact normal.
+    for (DeerAgent& d : deer_) {
+        glm::vec2 c[4];
+        float r[4];
+        footprint(d, c, r);
+        for (int p = 0; p < 3; ++p) {
+            colliders_.query(c[p].x, c[p].y, r[p], [&](const Collider& o) {
+                glm::vec2 dv = c[p] - glm::vec2(o.x, o.z);
+                float len = glm::length(dv), pen = r[p] + o.radius - len;
+                if (pen <= 0.0f) return;
+                glm::vec2 n = len > 1e-4f ? dv / len : glm::vec2(1.0f, 0.0f);
+                if (deerCanStand(terrain, d.pos + n * pen)) d.pos += n * pen;
+            });
+        }
+    }
+    uploadDeer(terrain);
+}
+
+void Vegetation::uploadDeer(const Terrain& terrain) {
+    if (meshes_[Deer].empty()) return;
+    std::array<std::vector<Instance>, kDeerPartCount> parts;
+    // Body-space point -> world, matching the vegetation shader (pitch, then yaw, then scale).
+    auto pitchRot = [](float a, glm::vec3 v) {
+        float c = std::cos(a), s = std::sin(a);
+        return glm::vec3(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
+    };
+    auto yawRot = [](float a, glm::vec3 v) {
+        float c = std::cos(a), s = std::sin(a);
+        return glm::vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+    };
+    for (const DeerAgent& d : deer_) {
+        float groundY = fitGround(terrain, d.pos.x, d.pos.y, d.yaw,
+                                  kDeerHipX * d.scale, kDeerHipZ * d.scale).y;
+        float stride = std::min(1.0f, d.speed / 1.5f);                 // 0 standing .. 1 walking+
+        float bob = std::abs(std::sin(d.gait)) * 0.03f * stride * d.scale;
+        glm::vec3 base(d.pos.x, groundY + bob, d.pos.y);
+        float bp = d.bodyPitch;
+        auto place = [&](int part, glm::vec3 local, float pitch) {
+            glm::vec3 w = base + yawRot(d.yaw, local) * d.scale;
+            parts[part].push_back({w, d.scale, d.yaw, d.variation, 1.0f, 0.0f, glm::vec3(1.0f),
+                                   glm::vec2(pitch, 0.0f), 0u});
+        };
+
+        place(d.type == DeerType::Fawn ? kDeerFawnBody : kDeerBody, glm::vec3(0.0f), bp);
+
+        // Legs stay vertical (the ground under each hip follows the slope); diagonal
+        // pairs swing together. Running lengthens the swing.
+        float amp = (d.speed > 4.0f ? 0.65f : 0.4f) * stride;
+        for (int i = 0; i < 4; ++i) {
+            float sx = (i < 2) ? 1.0f : -1.0f, sz = (i % 2 == 0) ? 1.0f : -1.0f;
+            float phase = (sx * sz > 0.0f) ? 0.0f : kPi;
+            glm::vec3 hip = pitchRot(bp, {kDeerHipX * sx, kDeerHipY, kDeerHipZ * sz});
+            place(i < 2 ? kDeerFrontLeg : kDeerHindLeg, hip, amp * std::sin(d.gait + phase));
+        }
+
+        glm::vec3 neckBase = pitchRot(bp, kDeerNeckBase);
+        place(kDeerNeck, neckBase, bp + d.neck);
+        glm::vec3 headPos = neckBase + pitchRot(bp + d.neck, kDeerNeckTop);
+        place(d.type == DeerType::Buck ? kDeerHeadBuck : kDeerHeadDoe, headPos, bp + d.neck + d.head);
+    }
+    for (size_t v = 0; v < parts.size() && v < meshes_[Deer].size(); ++v) {
+        Mesh& m = meshes_[Deer][v];
+        m.instanceCount = static_cast<GLsizei>(parts[v].size());
+        glBindBuffer(GL_ARRAY_BUFFER, m.instVbo);
+        glBufferData(GL_ARRAY_BUFFER, parts[v].size() * sizeof(Instance),
+                     parts[v].empty() ? nullptr : parts[v].data(), GL_DYNAMIC_DRAW);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
 void Vegetation::draw(const Shader& shader, float swayStrength) const {
-    for (const auto& list : meshes_) {
-        for (const Mesh& m : list) {
+    for (int k = 0; k < KindCount; ++k) {
+        shader.set("uObjectId", static_cast<float>(10 + k));   // objid::VegetationBase + kind
+        for (const Mesh& m : meshes_[k]) {
             if (m.instanceCount == 0) continue;
             shader.set("uSway", m.sway * swayStrength);
             shader.set("uAoHeight", m.ao);
