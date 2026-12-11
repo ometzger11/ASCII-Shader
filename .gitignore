@@ -7,3 +7,5 @@ cmake-build-*/
 *.user
 .DS_Store
 imgui.ini
+settings.ini
+defaults.ini

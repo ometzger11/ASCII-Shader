@@ -26,6 +26,9 @@ struct AsciiSettings {
     glm::vec3 bg{0.0f, 0.0f, 0.0f};     // ASCII-only background
     float bgDim = 1.0f;       // full color: background brightness (1 = true scene color)
     float contrast = 0.5f;    // full color: glyph lighter (dark cells) / darker (bright cells)
+    float glyphSat  = 1.8f;   // full color: glyph saturation relative to the background
+    float hueShift  = 20.0f;  // full color: glyph hue offset from the background, degrees
+    float hueJitter = 12.0f;  // full color: random extra hue offset per cell, +/- degrees
 };
 
 // Object IDs written by the scene shaders to color attachment 1 (R8, id / 255).

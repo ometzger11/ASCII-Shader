@@ -278,6 +278,9 @@ void AsciiPass::draw(const AsciiSettings& s, int fbw, int fbh, float pxPerPoint,
     glyphShader_.set("uBg", s.bg);
     glyphShader_.set("uBgDim", s.bgDim);
     glyphShader_.set("uContrast", s.contrast);
+    glyphShader_.set("uGlyphSat", s.glyphSat);
+    glyphShader_.set("uHueShift", s.hueShift * 0.0174533f);
+    glyphShader_.set("uHueJitter", s.hueJitter * 0.0174533f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindVertexArray(0);

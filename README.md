@@ -26,12 +26,21 @@ Built and run on macOS (Apple Silicon). Windows is a target but has not been tes
 | W A S D | Pan (Shift: faster) | Move (Shift: sprint) |
 | Space | | Jump |
 | F | Enter walk mode | Leave walk mode |
-| Tab | | Free the cursor to use the menu (Tab again to look around) |
+| Tab | | Free the cursor to use the panel (Tab again to look around) |
 | M | Cycle render mode: ASCII only, full color, off | same |
-| Esc | Quit | Leave walk mode |
+| H | Hide / show the parameter panel | same |
+| Esc | Open the menu | Open the menu (pauses walking) |
 
-Panel buttons drop you into walk mode in a forest, near a deer herd, or on an island.
-"Copy params" copies every current setting to the clipboard as C++ defaults.
+The app opens on a title menu: Explore, drop into a forest, near a deer herd or on an island,
+**Settings**, **Change defaults**, Quit. Esc reopens it at any time.
+
+- **Settings** (saved to `settings.ini`): max FPS, VSync, fullscreen, UI scale, mouse
+  sensitivity, invert Y, walk/sprint speed, field of view.
+- **Change defaults** (saved to `defaults.ini`): every scene parameter in one searchable list,
+  next to its factory value. The scene starts from these, and "Reset params" returns to them.
+
+Both files are written to the folder the app is run from. Delete them to get factory values back.
+"Copy params" in the panel copies every current setting to the clipboard as C++ defaults.
 
 ## Features
 
@@ -58,6 +67,7 @@ Panel buttons drop you into walk mode in a forest, near a deer herd, or on an is
 - [x] ASCII post-process (cell grid + glyph atlas)
 - [x] Full color / ASCII-only toggle
 - [x] First-person camera, jumping, ground collision
+- [x] Title / pause menu, Settings and Change defaults screens
 - [x] Edge glyphs, sky, vegetation
 - [ ] Per-object glyph sets (object IDs are in place)
 - [ ] Windows build verified

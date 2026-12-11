@@ -39,7 +39,7 @@ void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGr
     glfwGetCursorPos(window, &mx, &my);
     if (mouseLook) {
         yaw_   += static_cast<float>(mx - lastX_) * sensitivity;
-        pitch_ -= static_cast<float>(my - lastY_) * sensitivity;
+        pitch_ -= static_cast<float>(my - lastY_) * sensitivity * (invertY ? -1.0f : 1.0f);
         pitch_  = std::clamp(pitch_, -1.55f, 1.55f);
     }
     lastX_ = mx;

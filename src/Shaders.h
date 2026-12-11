@@ -680,7 +680,14 @@ uniform vec3  uFg;
 uniform vec3  uBg;
 uniform float uBgDim;        // full color: background brightness (1 = true scene color)
 uniform float uContrast;     // full color: how far the glyph color departs from the background
+uniform float uGlyphSat;     // full color: glyph saturation vs. the background's
+uniform float uHueShift;     // full color: glyph hue rotation from the background, radians
+uniform float uHueJitter;    // full color: random per-cell extra rotation, radians
 out vec4 FragColor;
+// YIQ: Y is luma, IQ is chroma. Rotating/scaling IQ changes hue and saturation
+// while leaving brightness alone.
+const mat3 kToYiq   = mat3(0.299, 0.596, 0.211,  0.587, -0.274, -0.523,  0.114, -0.322, 0.312);
+const mat3 kFromYiq = mat3(1.0, 1.0, 1.0,  0.956, -0.272, -1.106,  0.621, -0.647, 1.703);
 void main() {
     ivec2 p = ivec2(gl_FragCoord.x, uScreenPx.y - gl_FragCoord.y);   // top-left origin
     ivec2 cell = p / uCellPx;
@@ -718,6 +725,13 @@ void main() {
         // Glyph contrasts with it: lighter on dark cells, darker on bright ones.
         vec3 bg = clamp(col * uExposure, 0.0, 1.0) * uBgDim;
         vec3 fg = lum < 0.5 ? mix(bg, hue, uContrast) : bg * (1.0 - uContrast);
+        // Same brightness as before, different color: take the background's chroma,
+        // saturate and rotate it (plus a small random turn per cell), keep fg's luma.
+        vec3 bgYiq = kToYiq * bg;
+        float n = fract(52.9829189 * fract(dot(vec2(cell), vec2(0.06711056, 0.00583715))));
+        float a = uHueShift + (n - 0.5) * 2.0 * uHueJitter;
+        vec2 iq = mat2(cos(a), sin(a), -sin(a), cos(a)) * bgYiq.yz * uGlyphSat;
+        fg = clamp(kFromYiq * vec3((kToYiq * fg).x, iq), 0.0, 1.0);
         outCol = mix(bg, fg, cover);
     } else {
         // Hue only, at full brightness: the glyph shape already carries the shading.

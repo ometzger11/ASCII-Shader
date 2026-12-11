@@ -15,6 +15,7 @@ public:
     float jumpSpeed   = 6.0f;
     float gravity     = 18.0f;
     float sensitivity = 0.0025f;
+    bool  invertY     = false;
     float radius      = 0.35f;  // body radius for obstacle collision
     float stepHeight  = 0.4f;   // obstacles lower than this can be stepped onto
 

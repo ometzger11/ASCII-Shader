@@ -10,7 +10,9 @@
 #include <imgui_impl_opengl3.h>
 
 #include "AsciiPass.h"
+#include "Menu.h"
 #include "Player.h"
+#include "Settings.h"
 #include "Shader.h"
 #include "Shaders.h"
 #include "Terrain.h"
@@ -141,6 +143,9 @@ std::string paramsAsCode(const TerrainParams& t, const VegetationParams& v,
     v3("bg", a.bg);
     f("bgDim", a.bgDim);
     f("contrast", a.contrast);
+    f("glyphSat", a.glyphSat);
+    f("hueShift", a.hueShift);
+    f("hueJitter", a.hueJitter);
     return out;
 }
 
@@ -255,6 +260,22 @@ int main() {
     ImGui::StyleColorsDark();
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330 core");
+    {
+        // UI font: the same Cousine the glyphs use (embedded at build time).
+        extern const unsigned char kAsciiFontTtf[];
+        extern const unsigned int kAsciiFontTtfSize;
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;
+        ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kAsciiFontTtf),
+                                                   static_cast<int>(kAsciiFontTtfSize), 15.0f, &cfg);
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.FrameRounding = 4.0f;
+        st.GrabRounding = 4.0f;
+        st.WindowRounding = 6.0f;
+        st.Colors[ImGuiCol_Button]        = ImVec4(0.18f, 0.32f, 0.24f, 1.0f);
+        st.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.26f, 0.48f, 0.34f, 1.0f);
+        st.Colors[ImGuiCol_ButtonActive]  = ImVec4(0.32f, 0.58f, 0.40f, 1.0f);
+    }
 
     {
         Shader terrainShader(shaders::kTerrainVS, shaders::kTerrainFS);
@@ -267,12 +288,21 @@ int main() {
         ShadowMap shadowMap;
         if (!shadowMap.create()) std::fprintf(stderr, "Shadow map framebuffer incomplete\n");
         AsciiPass ascii;
-        AsciiSettings asciiSettings;
         GLuint skyVao = 0;                  // core profile needs a VAO bound to draw
         glGenVertexArrays(1, &skyVao);
 
-        TerrainParams params;
-        VegetationParams vparams;
+        // Saved preferences and defaults (factory values if the files don't exist yet).
+        AppSettings app;
+        loadIni(Menu::kSettingsFile, describe(app));
+        SceneParams defaults;
+        loadIni(Menu::kDefaultsFile, describe(defaults));
+        SceneParams cur = defaults;     // what the scene is using right now
+        TerrainParams& params = cur.terrain;
+        VegetationParams& vparams = cur.veg;
+        AsciiSettings& asciiSettings = cur.ascii;
+        Menu menu;
+        bool started = false;           // left the title menu at least once
+
         Terrain terrain;
         Vegetation vegetation;
         terrain.generate(params);
@@ -281,18 +311,20 @@ int main() {
         OrbitCamera cam;
         bool  autoRegen = true;
         bool  wireframe = false;
-        float fogDensity = 0.002f;
-        float waterClarity = 0.5f;  // 0 = opaque, 1 = fully see-through (straight down)
-        float tideAmount = 0.72f;   // meters the water rises/falls over a slow tide cycle
-        float waveAmount = 0.4f;    // meters of rolling wave height
-        float foamAmount = 1.2f;    // surf/shore foam on the water (0 none .. 2 lots)
-        int   sunStyle = 1;             // 0 = cartoon, 1 = realistic
-        float sunSize  = 0.06f;         // angular radius (radians)
-        float swellAmount = 4.0f;   // open-ocean wave height as a multiple of shore waves
-        float chopAmount  = 1.0f;   // crest sharpening in open water
-        bool  shadowsOn   = true;
-        float shadowRange = 110.0f; // half-size (m) of the shadowed area around you when walking
-        float sunAzimuth = 0.8f, sunElevation = 0.7f;
+        ViewParams& vw = cur.view;
+        float& fogDensity = vw.fogDensity;
+        float& waterClarity = vw.waterClarity;
+        float& tideAmount = vw.tideAmount;
+        float& waveAmount = vw.waveAmount;
+        float& foamAmount = vw.foamAmount;
+        int&   sunStyle = vw.sunStyle;
+        float& sunSize = vw.sunSize;
+        float& swellAmount = vw.swellAmount;
+        float& chopAmount = vw.chopAmount;
+        bool&  shadowsOn = vw.shadowsOn;
+        float& shadowRange = vw.shadowRange;
+        float& sunAzimuth = vw.sunAzimuth;
+        float& sunElevation = vw.sunElevation;
         double copiedUntil = 0.0;   // show "Copied!" until this time
         const glm::vec3 sky(0.70f, 0.82f, 0.94f);      // horizon color (also fog)
         const glm::vec3 zenith(0.36f, 0.58f, 0.88f);
@@ -354,6 +386,41 @@ int main() {
             walkMenu = false;
         };
 
+        // --- App settings: push them into the window, player and UI ---
+        int winX = 100, winY = 100, winW = 1280, winH = 800;   // restored when leaving fullscreen
+        bool isFullscreen = false;
+        auto applySettings = [&]() {
+            if (app.fullscreen != isFullscreen) {
+                if (app.fullscreen) {
+                    glfwGetWindowPos(window, &winX, &winY);
+                    glfwGetWindowSize(window, &winW, &winH);
+                    GLFWmonitor* mon = glfwGetPrimaryMonitor();
+                    const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
+                    if (vm) glfwSetWindowMonitor(window, mon, 0, 0, vm->width, vm->height, vm->refreshRate);
+                } else {
+                    glfwSetWindowMonitor(window, nullptr, winX, winY, winW, winH, 0);
+                }
+                isFullscreen = app.fullscreen;
+            }
+            glfwSwapInterval(app.vsync ? 1 : 0);
+            ImGui::GetStyle().FontScaleMain = app.uiScale;
+            player.sensitivity = 0.0025f * app.mouseSens;
+            player.invertY = app.invertY;
+            player.walkSpeed = app.walkSpeed;
+            player.sprintSpeed = app.sprintSpeed;
+        };
+        applySettings();
+        // Open or close the menu; in walk mode the cursor is freed while it's up.
+        auto closeMenu = [&]() {
+            menu.screen = Menu::Screen::None;
+            started = true;
+            if (walking) setMouseCaptured(!walkMenu);
+        };
+        auto openMenu = [&](Menu::Screen s) {
+            menu.show(s);
+            if (walking) setMouseCaptured(false);
+        };
+
         glEnable(GL_DEPTH_TEST);
         double lastTime = glfwGetTime();
 
@@ -368,30 +435,39 @@ int main() {
             ImGui::NewFrame();
             ImGuiIO& io = ImGui::GetIO();
 
-            // --- Mode keys: F toggles walk mode; Esc leaves walk mode, else quits ---
-            if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+            const bool menuOpen = menu.open();
+            const bool keysFree = !io.WantTextInput && !menuOpen;
+
+            // --- Mode keys: F toggles walk mode; Esc opens the menu (the menu handles Esc itself) ---
+            if (keysFree && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
                 if (walking) exitWalk(); else enterWalk();
             }
             // M cycles render mode: ASCII only -> full color -> off.
             if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_M, false))
                 asciiSettings.mode = (asciiSettings.mode + 1) % 3;
-            // Tab (walk mode): free the cursor to use the menu, Tab again to look around.
-            if (walking && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+            // H hides/shows the parameter panel.
+            if (keysFree && ImGui::IsKeyPressed(ImGuiKey_H, false)) {
+                app.showPanel = !app.showPanel;
+                saveIni(Menu::kSettingsFile, describe(app), "ASCII Shader settings");
+            }
+            // Tab (walk mode): free the cursor to use the panel, Tab again to look around.
+            if (walking && keysFree && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
                 walkMenu = !walkMenu;
+                if (walkMenu) app.showPanel = true;
                 setMouseCaptured(!walkMenu);
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                if (walking) exitWalk();
-                else glfwSetWindowShouldClose(window, GLFW_TRUE);
-            }
+            if (keysFree && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) openMenu(Menu::Screen::Main);
 
             // --- Camera input ---
+            const float orbitSens = 0.005f * app.mouseSens;
             if (walking) {
-                player.update(window, terrain, vegetation.colliders(), dt, !io.WantTextInput, !walkMenu);
-            } else if (!io.WantCaptureMouse) {
+                player.update(window, terrain, vegetation.colliders(), dt, keysFree, !walkMenu && !menuOpen);
+            } else if (menuOpen && !started) {
+                cam.yaw += dt * 0.04f;   // slow turntable behind the title menu
+            } else if (!io.WantCaptureMouse && !menuOpen) {
                 if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    cam.yaw   += io.MouseDelta.x * 0.005f;
-                    cam.pitch += io.MouseDelta.y * 0.005f;
+                    cam.yaw   += io.MouseDelta.x * orbitSens;
+                    cam.pitch += io.MouseDelta.y * orbitSens * (app.invertY ? -1.0f : 1.0f);
                     cam.pitch = std::clamp(cam.pitch, 0.05f, 1.5f);
                 }
                 cam.distance *= std::pow(0.9f, io.MouseWheel);
@@ -399,7 +475,7 @@ int main() {
             }
             if (!walking) {
                 // WASD pans the orbit target across the ground, relative to the view.
-                if (!io.WantCaptureKeyboard) {
+                if (!io.WantCaptureKeyboard && !menuOpen) {
                     glm::vec3 fwd(-std::cos(cam.yaw), 0.0f, -std::sin(cam.yaw)); // toward target
                     glm::vec3 right(-fwd.z, 0.0f, fwd.x);
                     glm::vec3 move(0.0f);
@@ -425,150 +501,172 @@ int main() {
 
             // --- Terrain panel ---
             bool terrainChanged = false, vegChanged = false;
+            const bool panelVisible = app.showPanel && !menuOpen;
             ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(400, 0), ImGuiCond_FirstUseEver);
-            ImGui::Begin("Terrain");
+            if (panelVisible) ImGui::Begin("Terrain  (H to hide, Esc for menu)");
+            bool regenClicked = false;
+            if (panelVisible) {
 
-            if (walking) {
-                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Walking  (F / Esc to leave)");
-                ImGui::TextDisabled("WASD move  Mouse look  Space jump  Shift sprint");
-                ImGui::TextDisabled(walkMenu ? "Tab: back to mouse look" : "Tab: use this menu");
-            } else {
-                if (ImGui::Button("Drop in forest (F)")) enterWalk();
-                ImGui::SameLine();
-                if (ImGui::Button("Drop near deer")) enterWalk(Drop::Deer);
-                ImGui::SameLine();
-                ImGui::BeginDisabled(terrain.islandCount() == 0);
-                if (ImGui::Button("Drop on island")) enterWalk(Drop::Island);
-                ImGui::EndDisabled();
-            }
-            ImGui::Separator();
-
-            if (ImGui::CollapsingHeader("ASCII", ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::Combo("Mode (M)", &asciiSettings.mode, "Off\0ASCII only\0Full color\0");
-                ui::SliderFloat("Cell size", &asciiSettings.cellSize, 4.0f, 32.0f, "%.0f pt");
-                ui::SliderFloat("Exposure", &asciiSettings.exposure, 0.2f, 4.0f);
-                ui::SliderFloat("Gamma", &asciiSettings.gamma, 0.3f, 3.0f);
-                ImGui::InputText("Ramp (first = blank)", asciiSettings.ramp, sizeof(asciiSettings.ramp));
-                if (asciiSettings.mode != 2) ImGui::Checkbox("Square for brightest", &asciiSettings.blockTop);
-                if (asciiSettings.blockTop && asciiSettings.mode != 2) {
-                    ui::SliderFloat("Square size", &asciiSettings.blockSize, 0.3f, 1.0f);
-                    ui::SliderFloat("Square above", &asciiSettings.squareAt, 0.3f, 1.0f);
-                }
-                ui::SliderFloat("Blank below", &asciiSettings.blankBelow, 0.0f, 0.2f, "%.3f");
-                if (asciiSettings.mode == 2) {
-                    ui::SliderFloat("Background", &asciiSettings.bgDim, 0.0f, 1.0f);
-                    ui::SliderFloat("Glyph contrast", &asciiSettings.contrast, 0.0f, 1.0f);
+                if (walking) {
+                    ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Walking  (F to leave)");
+                    ImGui::TextDisabled("WASD move  Mouse look  Space jump  Shift sprint");
+                    ImGui::TextDisabled(walkMenu ? "Tab: back to mouse look" : "Tab: use this menu");
                 } else {
-                    ImGui::Checkbox("Colored glyphs", &asciiSettings.colorGlyphs);
-                    if (!asciiSettings.colorGlyphs) ImGui::ColorEdit3("Glyph color", &asciiSettings.fg.x);
-                    ImGui::ColorEdit3("Background", &asciiSettings.bg.x);
+                    if (ImGui::Button("Drop in forest (F)")) enterWalk();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Drop near deer")) enterWalk(Drop::Deer);
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(terrain.islandCount() == 0);
+                    if (ImGui::Button("Drop on island")) enterWalk(Drop::Island);
+                    ImGui::EndDisabled();
                 }
-                ui::SliderFloat("Color vote tolerance", &asciiSettings.voteTol, 0.01f, 0.5f);
-                ImGui::Checkbox("Edge glyphs", &asciiSettings.edges);
-                if (asciiSettings.edges) {
-                    ui::SliderFloat("Edge threshold", &asciiSettings.edgeThreshold, 0.005f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
-                    ui::SliderFloat("Edge coverage", &asciiSettings.edgeMinFrac, 0.01f, 0.5f);
-                    ui::SliderFloat("Edge max distance", &asciiSettings.edgeMaxDist, 5.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-                    ImGui::InputText("Edge chars | \\ _ /", asciiSettings.edgeChars, sizeof(asciiSettings.edgeChars));
+                ImGui::Separator();
+
+                if (ImGui::CollapsingHeader("ASCII", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    ImGui::Combo("Mode (M)", &asciiSettings.mode, "Off\0ASCII only\0Full color\0");
+                    ui::SliderFloat("Cell size", &asciiSettings.cellSize, 4.0f, 32.0f, "%.0f pt");
+                    ui::SliderFloat("Exposure", &asciiSettings.exposure, 0.2f, 4.0f);
+                    ui::SliderFloat("Gamma", &asciiSettings.gamma, 0.3f, 3.0f);
+                    ImGui::InputText("Ramp (first = blank)", asciiSettings.ramp, sizeof(asciiSettings.ramp));
+                    if (asciiSettings.mode != 2) ImGui::Checkbox("Square for brightest", &asciiSettings.blockTop);
+                    if (asciiSettings.blockTop && asciiSettings.mode != 2) {
+                        ui::SliderFloat("Square size", &asciiSettings.blockSize, 0.3f, 1.0f);
+                        ui::SliderFloat("Square above", &asciiSettings.squareAt, 0.3f, 1.0f);
+                    }
+                    ui::SliderFloat("Blank below", &asciiSettings.blankBelow, 0.0f, 0.2f, "%.3f");
+                    if (asciiSettings.mode == 2) {
+                        ui::SliderFloat("Background", &asciiSettings.bgDim, 0.0f, 1.0f);
+                        ui::SliderFloat("Glyph contrast", &asciiSettings.contrast, 0.0f, 1.0f);
+                    ui::SliderFloat("Glyph saturation", &asciiSettings.glyphSat, 0.0f, 4.0f, "%.2f");
+                    ui::SliderFloat("Glyph hue shift", &asciiSettings.hueShift, -180.0f, 180.0f, "%.0f deg");
+                    ui::SliderFloat("Glyph hue jitter", &asciiSettings.hueJitter, 0.0f, 90.0f, "%.0f deg");
+                    } else {
+                        ImGui::Checkbox("Colored glyphs", &asciiSettings.colorGlyphs);
+                        if (!asciiSettings.colorGlyphs) ImGui::ColorEdit3("Glyph color", &asciiSettings.fg.x);
+                        ImGui::ColorEdit3("Background", &asciiSettings.bg.x);
+                    }
+                    ui::SliderFloat("Color vote tolerance", &asciiSettings.voteTol, 0.01f, 0.5f);
+                    ImGui::Checkbox("Edge glyphs", &asciiSettings.edges);
+                    if (asciiSettings.edges) {
+                        ui::SliderFloat("Edge threshold", &asciiSettings.edgeThreshold, 0.005f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+                        ui::SliderFloat("Edge coverage", &asciiSettings.edgeMinFrac, 0.01f, 0.5f);
+                        ui::SliderFloat("Edge max distance", &asciiSettings.edgeMaxDist, 5.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+                        ImGui::InputText("Edge chars | \\ _ /", asciiSettings.edgeChars, sizeof(asciiSettings.edgeChars));
+                    }
+                    if (asciiSettings.mode != 0) ImGui::Text("Grid: %d x %d cells", ascii.cols(), ascii.rows());
                 }
-                if (asciiSettings.mode != 0) ImGui::Text("Grid: %d x %d cells", ascii.cols(), ascii.rows());
-            }
-            ImGui::Separator();
+                ImGui::Separator();
 
-            terrainChanged |= ImGui::InputScalar("Seed", ImGuiDataType_U32, &params.seed);
-            ImGui::SameLine();
-            if (ImGui::Button("Random")) { params.seed = seedRng(); terrainChanged = true; }
-
-            if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
-                terrainChanged |= ui::SliderFloat("Noise scale", &params.noiseScale, 0.001f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
-                terrainChanged |= ui::SliderInt("Octaves", &params.octaves, 1, 10);
-                terrainChanged |= ui::SliderFloat("Persistence", &params.persistence, 0.1f, 0.9f);
-                terrainChanged |= ui::SliderFloat("Lacunarity", &params.lacunarity, 1.5f, 3.5f);
-                terrainChanged |= ui::SliderFloat("Redistribution", &params.redistribution, 0.5f, 4.0f);
-                terrainChanged |= ui::SliderFloat("Height scale", &params.heightScale, 1.0f, 150.0f);
-                terrainChanged |= ui::SliderFloat("Water level", &params.waterLevel, -1.0f, 1.0f);
-                terrainChanged |= ImGui::DragFloat2("Offset", &params.offset.x, 1.0f);
-            }
-            if (ImGui::CollapsingHeader("Vegetation", ImGuiTreeNodeFlags_DefaultOpen)) {
-                vegChanged |= ImGui::Checkbox("Enabled", &vparams.enabled);
-                ImGui::SeparatorText("Forests");
-                vegChanged |= ui::SliderFloat("Coverage", &vparams.forestCoverage, 0.0f, 1.0f);
-                vegChanged |= ui::SliderFloat("Patch scale", &vparams.forestScale, 0.002f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
-                vegChanged |= ui::SliderFloat("Edge softness", &vparams.forestEdge, 0.0f, 1.0f);
-                vegChanged |= ui::SliderFloat("Clearings", &vparams.clearings, 0.0f, 0.8f);
-                vegChanged |= ui::SliderFloat("Forest density", &vparams.forestDensity, 0.0f, 2.0f);
-                vegChanged |= ui::SliderFloat("Open-land trees", &vparams.openTreeDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Conifer share", &vparams.coniferShare, 0.0f, 1.0f);
-                ImGui::SeparatorText("Ground cover");
-                vegChanged |= ui::SliderFloat("Bushes", &vparams.bushDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Flowers", &vparams.flowerDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Grass", &vparams.grassDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Rocks", &vparams.rockDensity, 0.0f, 3.0f);
-                ui::SliderFloat("Wind", &vparams.sway, 0.0f, 3.0f);
-            }
-            if (ImGui::CollapsingHeader("Islands", ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::Text("Islands detected: %d", terrain.islandCount());
-                terrainChanged |= ui::SliderFloat("Max island area", &params.islandMaxArea, 200.0f, 50000.0f, "%.0f m2", ImGuiSliderFlags_Logarithmic);
-                vegChanged |= ui::SliderFloat("Palms", &vparams.palmDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Shells", &vparams.shellDensity, 0.0f, 3.0f);
-            }
-            if (ImGui::CollapsingHeader("Wildlife", ImGuiTreeNodeFlags_DefaultOpen)) {
-                vegChanged |= ui::SliderFloat("Deer herds", &vparams.deerDensity, 0.0f, 3.0f);
-                vegChanged |= ui::SliderFloat("Crabs (islands)", &vparams.crabDensity, 0.0f, 3.0f);
-            }
-            if (ImGui::CollapsingHeader("Mesh")) {
-                terrainChanged |= ui::SliderInt("Resolution", &params.resolution, 16, 1024);
-                terrainChanged |= ui::SliderFloat("Size", &params.size, 50.0f, 1000.0f);
-            }
-            if (ImGui::CollapsingHeader("View")) {
-                ImGui::Checkbox("Wireframe", &wireframe);
-                ImGui::Checkbox("Shadows", &shadowsOn);
-                ui::SliderFloat("Shadow range", &shadowRange, 30.0f, 400.0f, "%.0f m");
-                ui::SliderFloat("Fog density", &fogDensity, 0.0f, 0.01f, "%.4f");
-                ui::SliderFloat("Water clarity", &waterClarity, 0.0f, 1.0f);
-                ui::SliderFloat("Tide", &tideAmount, 0.0f, 3.0f, "%.2f m");
-                ui::SliderFloat("Waves", &waveAmount, 0.0f, 1.0f, "%.2f m");
-                ui::SliderFloat("Foam", &foamAmount, 0.0f, 2.0f);
-                ui::SliderFloat("Ocean swell", &swellAmount, 1.0f, 8.0f);
-                ui::SliderFloat("Choppiness", &chopAmount, 0.0f, 2.0f);
-                ui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 6.283f);
-                ui::SliderFloat("Sun elevation", &sunElevation, 0.05f, 1.57f);
-                ImGui::Combo("Sun style", &sunStyle, "Cartoon\0Realistic\0");
-                ui::SliderFloat("Sun size", &sunSize, 0.01f, 0.2f);
-            }
-
-            ImGui::Separator();
-            ImGui::Checkbox("Auto regenerate", &autoRegen);
-            ImGui::SameLine();
-            bool regenClicked = ImGui::Button("Generate");
-            if (ImGui::Button("Reset params")) {
-                params = TerrainParams{};
-                vparams = VegetationParams{};
-                terrainChanged = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Copy params")) {
-                ImGui::SetClipboardText(paramsAsCode(params, vparams, fogDensity, waterClarity,
-                                                     sunAzimuth, sunElevation, tideAmount,
-                                                     waveAmount, foamAmount, swellAmount, chopAmount,
-                                                     sunStyle, sunSize, shadowsOn, shadowRange,
-                                                     asciiSettings).c_str());
-                copiedUntil = glfwGetTime() + 2.0;
-            }
-            if (glfwGetTime() < copiedUntil) {
+                terrainChanged |= ImGui::InputScalar("Seed", ImGuiDataType_U32, &params.seed);
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Copied!");
+                if (ImGui::Button("Random")) { params.seed = seedRng(); terrainChanged = true; }
+
+                if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    terrainChanged |= ui::SliderFloat("Noise scale", &params.noiseScale, 0.001f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                    terrainChanged |= ui::SliderInt("Octaves", &params.octaves, 1, 10);
+                    terrainChanged |= ui::SliderFloat("Persistence", &params.persistence, 0.1f, 0.9f);
+                    terrainChanged |= ui::SliderFloat("Lacunarity", &params.lacunarity, 1.5f, 3.5f);
+                    terrainChanged |= ui::SliderFloat("Redistribution", &params.redistribution, 0.5f, 4.0f);
+                    terrainChanged |= ui::SliderFloat("Height scale", &params.heightScale, 1.0f, 150.0f);
+                    terrainChanged |= ui::SliderFloat("Water level", &params.waterLevel, -1.0f, 1.0f);
+                    terrainChanged |= ImGui::DragFloat2("Offset", &params.offset.x, 1.0f);
+                }
+                if (ImGui::CollapsingHeader("Vegetation", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    vegChanged |= ImGui::Checkbox("Enabled", &vparams.enabled);
+                    ImGui::SeparatorText("Forests");
+                    vegChanged |= ui::SliderFloat("Coverage", &vparams.forestCoverage, 0.0f, 1.0f);
+                    vegChanged |= ui::SliderFloat("Patch scale", &vparams.forestScale, 0.002f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                    vegChanged |= ui::SliderFloat("Edge softness", &vparams.forestEdge, 0.0f, 1.0f);
+                    vegChanged |= ui::SliderFloat("Clearings", &vparams.clearings, 0.0f, 0.8f);
+                    vegChanged |= ui::SliderFloat("Forest density", &vparams.forestDensity, 0.0f, 2.0f);
+                    vegChanged |= ui::SliderFloat("Open-land trees", &vparams.openTreeDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Conifer share", &vparams.coniferShare, 0.0f, 1.0f);
+                    ImGui::SeparatorText("Ground cover");
+                    vegChanged |= ui::SliderFloat("Bushes", &vparams.bushDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Flowers", &vparams.flowerDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Grass", &vparams.grassDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Rocks", &vparams.rockDensity, 0.0f, 3.0f);
+                    ui::SliderFloat("Wind", &vparams.sway, 0.0f, 3.0f);
+                }
+                if (ImGui::CollapsingHeader("Islands", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    ImGui::Text("Islands detected: %d", terrain.islandCount());
+                    terrainChanged |= ui::SliderFloat("Max island area", &params.islandMaxArea, 200.0f, 50000.0f, "%.0f m2", ImGuiSliderFlags_Logarithmic);
+                    vegChanged |= ui::SliderFloat("Palms", &vparams.palmDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Shells", &vparams.shellDensity, 0.0f, 3.0f);
+                }
+                if (ImGui::CollapsingHeader("Wildlife", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    vegChanged |= ui::SliderFloat("Deer herds", &vparams.deerDensity, 0.0f, 3.0f);
+                    vegChanged |= ui::SliderFloat("Crabs (islands)", &vparams.crabDensity, 0.0f, 3.0f);
+                }
+                if (ImGui::CollapsingHeader("Mesh")) {
+                    terrainChanged |= ui::SliderInt("Resolution", &params.resolution, 16, 1024);
+                    terrainChanged |= ui::SliderFloat("Size", &params.size, 50.0f, 1000.0f);
+                }
+                if (ImGui::CollapsingHeader("View")) {
+                    ImGui::Checkbox("Wireframe", &wireframe);
+                    ImGui::Checkbox("Shadows", &shadowsOn);
+                    ui::SliderFloat("Shadow range", &shadowRange, 30.0f, 400.0f, "%.0f m");
+                    ui::SliderFloat("Fog density", &fogDensity, 0.0f, 0.01f, "%.4f");
+                    ui::SliderFloat("Water clarity", &waterClarity, 0.0f, 1.0f);
+                    ui::SliderFloat("Tide", &tideAmount, 0.0f, 3.0f, "%.2f m");
+                    ui::SliderFloat("Waves", &waveAmount, 0.0f, 1.0f, "%.2f m");
+                    ui::SliderFloat("Foam", &foamAmount, 0.0f, 2.0f);
+                    ui::SliderFloat("Ocean swell", &swellAmount, 1.0f, 8.0f);
+                    ui::SliderFloat("Choppiness", &chopAmount, 0.0f, 2.0f);
+                    ui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 6.283f);
+                    ui::SliderFloat("Sun elevation", &sunElevation, 0.05f, 1.57f);
+                    ImGui::Combo("Sun style", &sunStyle, "Cartoon\0Realistic\0");
+                    ui::SliderFloat("Sun size", &sunSize, 0.01f, 0.2f);
+                }
+
+                ImGui::Separator();
+                ImGui::Checkbox("Auto regenerate", &autoRegen);
+                ImGui::SameLine();
+                regenClicked = ImGui::Button("Generate");
+                if (ImGui::Button("Reset params")) {
+                    cur = defaults;   // your saved defaults (Esc > Change defaults)
+                    terrainChanged = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Copy params")) {
+                    ImGui::SetClipboardText(paramsAsCode(params, vparams, fogDensity, waterClarity,
+                                                         sunAzimuth, sunElevation, tideAmount,
+                                                         waveAmount, foamAmount, swellAmount, chopAmount,
+                                                         sunStyle, sunSize, shadowsOn, shadowRange,
+                                                         asciiSettings).c_str());
+                    copiedUntil = glfwGetTime() + 2.0;
+                }
+                if (glfwGetTime() < copiedUntil) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Copied!");
+                }
+
+                ImGui::Text("%zu terrain triangles | %.0f FPS", terrain.triangleCount(), io.Framerate);
+                for (int k = 0; k < Vegetation::KindCount; ++k) {
+                    auto kind = static_cast<Vegetation::Kind>(k);
+                    ImGui::Text("%s: %zu", Vegetation::kindName(kind), vegetation.instanceCount(kind));
+                    if (k % 3 != 2) ImGui::SameLine();
+                }
+                if (!walking) ImGui::TextDisabled("Drag: orbit  WASD: pan  Scroll: zoom  F: walk  Esc: menu");
+                ImGui::End();
             }
 
-            ImGui::Text("%zu terrain triangles | %.0f FPS", terrain.triangleCount(), io.Framerate);
-            for (int k = 0; k < Vegetation::KindCount; ++k) {
-                auto kind = static_cast<Vegetation::Kind>(k);
-                ImGui::Text("%s: %zu", Vegetation::kindName(kind), vegetation.instanceCount(kind));
-                if (k % 3 != 2) ImGui::SameLine();
+            // --- Menu screens (title / pause, Settings, Change defaults) ---
+            if (menuOpen) {
+                Menu::Actions act = menu.draw(app, defaults, cur, started, walking, terrain.islandCount() > 0);
+                if (act.settingsChanged) applySettings();
+                if (act.applyToScene) {
+                    cur = menu.draft();
+                    terrainChanged = true;
+                }
+                if (act.quit) glfwSetWindowShouldClose(window, GLFW_TRUE);
+                if (act.leaveWalk) exitWalk();
+                if (act.dropForest) enterWalk(Drop::Forest);
+                if (act.dropDeer) enterWalk(Drop::Deer);
+                if (act.dropIsland) enterWalk(Drop::Island);
+                if (!menu.open()) closeMenu();
             }
-            if (!walking) ImGui::TextDisabled("Drag: orbit  WASD: pan  Scroll: zoom  F: walk  Esc: quit");
-            ImGui::End();
 
             if (regenClicked || (autoRegen && terrainChanged)) terrain.generate(params);
             if (regenClicked || (autoRegen && (terrainChanged || vegChanged)))
@@ -585,7 +683,7 @@ int main() {
             if (fbw > 0 && fbh > 0) {
                 const TerrainParams& tp = terrain.params();
                 float nearZ = walking ? 0.1f : 0.5f;
-                float fov   = walking ? 70.0f : 60.0f;
+                float fov   = walking ? app.walkFov : app.orbitFov;
                 glm::mat4 proj = glm::perspective(glm::radians(fov),
                                                   static_cast<float>(fbw) / fbh, nearZ, 3000.0f);
                 glm::vec3 eye = walking ? player.eyePosition() : cam.position();
@@ -695,7 +793,9 @@ int main() {
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
+            limitFrameRate(app.maxFps);
         }
+        saveIni(Menu::kSettingsFile, describe(app), "ASCII Shader settings");
         glDeleteVertexArrays(1, &skyVao);
         shadowMap.destroy();
     } // GL objects destroyed while the context is alive
