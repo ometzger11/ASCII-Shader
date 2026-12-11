@@ -30,11 +30,16 @@ public:
     glm::vec3 forward() const;
     glm::mat4 view() const;
     bool grounded() const { return grounded_; }
+    float leapCooldownRemaining() const { return leapCooldownRemaining_; }
 
 private:
     glm::vec3 feet_{0.0f};
     float yaw_ = 0.0f, pitch_ = 0.0f;
     float velY_ = 0.0f;
+    glm::vec3 leapVelocity_{0.0f};
+    float leapCooldownRemaining_ = 0.0f;
     bool grounded_ = false;
+    bool leapActive_ = false;
+    bool leapKeyWasDown_ = false;
     double lastX_ = 0.0, lastY_ = 0.0;
 };

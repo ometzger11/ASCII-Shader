@@ -510,7 +510,7 @@ int main() {
 
                 if (walking) {
                     ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "Walking  (F to leave)");
-                    ImGui::TextDisabled("WASD move  Mouse look  Space jump  Shift sprint");
+                    ImGui::TextDisabled("WASD move  Mouse look  Space jump  E super jump  Shift sprint");
                     ImGui::TextDisabled(walkMenu ? "Tab: back to mouse look" : "Tab: use this menu");
                 } else {
                     if (ImGui::Button("Drop in forest (F)")) enterWalk();
@@ -666,6 +666,40 @@ int main() {
                 if (act.dropDeer) enterWalk(Drop::Deer);
                 if (act.dropIsland) enterWalk(Drop::Island);
                 if (!menu.open()) closeMenu();
+            }
+
+            if (walking && !menu.open()) {
+                const float cooldown = player.leapCooldownRemaining();
+                const bool ready = cooldown <= 0.0f;
+                char label[64];
+                if (ready)
+                    std::snprintf(label, sizeof(label), "SUPER JUMP [E]  READY");
+                else
+                    std::snprintf(label, sizeof(label), "SUPER JUMP [E]  %.1fs", cooldown);
+
+                ImGuiViewport* viewport = ImGui::GetMainViewport();
+                ImDrawList* draw = ImGui::GetForegroundDrawList();
+                const float fontSize = ImGui::GetFontSize();
+                const ImVec2 labelSize = ImGui::CalcTextSize(label);
+                const float width = std::max(labelSize.x, fontSize * 12.0f) + fontSize * 1.6f;
+                const float height = fontSize * 3.2f;
+                const ImVec2 min(viewport->WorkPos.x + (viewport->WorkSize.x - width) * 0.5f,
+                                 viewport->WorkPos.y + viewport->WorkSize.y - height - fontSize);
+                const ImVec2 max(min.x + width, min.y + height);
+                draw->AddRectFilled(min, max, IM_COL32(10, 14, 12, 210), 4.0f);
+                const ImU32 color = ready ? IM_COL32(145, 245, 160, 255) : IM_COL32(220, 220, 190, 255);
+                draw->AddText(ImVec2(min.x + fontSize * 0.8f, min.y + fontSize * 0.45f), color, label);
+                const float meterPadding = fontSize * 0.8f;
+                const float meterY = min.y + fontSize * 1.75f;
+                const float meterWidth = width - meterPadding * 2.0f;
+                const float progress = ready ? 1.0f : 1.0f - cooldown / 3.0f;
+                const float glyphWidth = ImGui::CalcTextSize("#").x;
+                const int barCells = std::max(1, static_cast<int>(meterWidth / glyphWidth) - 1);
+                const int filledCells = static_cast<int>(barCells * progress);
+                const std::string meter = "[" + std::string(filledCells, '#') +
+                    std::string(barCells - filledCells, '.') + "]";
+                const float meterTextWidth = ImGui::CalcTextSize(meter.c_str()).x;
+                draw->AddText(ImVec2(min.x + (width - meterTextWidth) * 0.5f, meterY), color, meter.c_str());
             }
 
             if (regenClicked || (autoRegen && terrainChanged)) terrain.generate(params);

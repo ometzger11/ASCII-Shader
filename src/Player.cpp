@@ -14,6 +14,10 @@ void Player::spawn(const Terrain& terrain, float x, float z, float yaw, float dr
     yaw_ = yaw;
     pitch_ = 0.0f;
     velY_ = 0.0f;
+    leapVelocity_ = glm::vec3(0.0f);
+    leapCooldownRemaining_ = 0.0f;
+    leapKeyWasDown_ = false;
+    leapActive_ = false;
     grounded_ = false;
 }
 
@@ -34,6 +38,8 @@ glm::mat4 Player::view() const {
 
 void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGrid& obstacles,
                     float dt, bool keyboardEnabled, bool mouseLook) {
+    leapCooldownRemaining_ = std::max(0.0f, leapCooldownRemaining_ - dt);
+
     // --- Mouse look (paused while the cursor is free for the menu) ---
     double mx, my;
     glfwGetCursorPos(window, &mx, &my);
@@ -50,6 +56,9 @@ void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGr
     glm::vec3 right(-fwd.z, 0.0f, fwd.x);
     glm::vec3 move(0.0f);
     bool jump = false, sprint = false;
+    bool leapKeyDown = glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS;
+    bool leapPressed = keyboardEnabled && leapKeyDown && !leapKeyWasDown_;
+    leapKeyWasDown_ = leapKeyDown;
     if (keyboardEnabled) {
         auto down = [&](int key) { return glfwGetKey(window, key) == GLFW_PRESS; };
         if (down(GLFW_KEY_W)) move += fwd;
@@ -59,8 +68,26 @@ void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGr
         jump   = down(GLFW_KEY_SPACE);
         sprint = down(GLFW_KEY_LEFT_SHIFT) || down(GLFW_KEY_RIGHT_SHIFT);
     }
-    if (glm::dot(move, move) > 0.0f)
-        feet_ += glm::normalize(move) * (sprint ? sprintSpeed : walkSpeed) * dt;
+    if (glm::dot(move, move) > 0.0f) {
+        const float moveSpeed = sprint ? sprintSpeed : walkSpeed;
+        if (leapActive_)
+            leapVelocity_ += glm::normalize(move) * (moveSpeed * 0.18f * dt);
+        else
+            feet_ += glm::normalize(move) * moveSpeed * dt;
+    }
+    if (leapPressed && leapCooldownRemaining_ <= 0.0f) {
+        const glm::vec3 cameraDirection = forward();
+        const glm::vec3 launch = cameraDirection * 70.0f;
+        const glm::vec3 carriedMove = glm::dot(move, move) > 0.0f
+            ? glm::normalize(move) * (sprint ? sprintSpeed : walkSpeed)
+            : glm::vec3(0.0f);
+        velY_ = std::max(cameraDirection.y * 30.0f + 8.0f, 6.0f);
+        grounded_ = false;
+        leapVelocity_ = (glm::vec3(launch.x, 0.0f, launch.z) + carriedMove) * 0.3f;
+        leapActive_ = true;
+        leapCooldownRemaining_ = 3.0f;
+    }
+    if (leapActive_) feet_ += leapVelocity_ * dt;
 
     // Stay on the terrain patch.
     const float half = terrain.params().size * 0.5f - 0.5f;
@@ -101,6 +128,8 @@ void Player::update(GLFWwindow* window, const Terrain& terrain, const ColliderGr
         feet_.y = ground;
         velY_ = 0.0f;
         grounded_ = true;
+        leapVelocity_ = glm::vec3(0.0f);
+        leapActive_ = false;
     } else if (grounded_ && feet_.y - ground < 0.4f && velY_ <= 0.0f) {
         // Walking downhill: stick to the ground instead of hopping off small drops.
         feet_.y = ground;

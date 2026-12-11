@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cstring>
 
 namespace {
@@ -21,12 +22,15 @@ void dimBackground(float alpha) {
 }
 
 // A centered, undecorated window of the given size (clamped to the screen).
+// A size.y of 0 fits the height to the contents, so there's nothing to scroll.
 bool beginCentered(const char* id, ImVec2 size) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float maxH = vp->WorkSize.y - 40.0f;
     size.x = std::min(size.x, vp->WorkSize.x - 40.0f);
-    size.y = std::min(size.y, vp->WorkSize.y - 40.0f);
+    size.y = std::min(size.y, maxH);
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (size.y <= 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, maxH));
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoSavedSettings;
@@ -118,7 +122,7 @@ Menu::Actions Menu::drawMain(bool started, bool walking, bool hasIslands) {
     const float bw = fs * 17.0f;
     const char* subtitle = "A procedurally generated wilderness drawn by ASCII characters";
     const float w = std::max(fs * 26.0f, ImGui::CalcTextSize(subtitle).x + 56.0f + fs * 2.0f);
-    if (beginCentered("##main", ImVec2(w, fs * (walking ? 31.5f : 29.0f)))) {
+    if (beginCentered("##main", ImVec2(w, 0.0f))) {
         ImGui::Dummy(ImVec2(0, fs * 0.4f));
         centeredText("ASCII World", kAccent, ImGui::GetStyle().FontSizeBase * 3.2f);
         centeredText(subtitle, kDim);
